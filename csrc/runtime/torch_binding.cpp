@@ -21,6 +21,15 @@ namespace {
 
 using namespace ascend_gc_moe;
 
+struct PyWorkspaceHolder;
+
+// 全局运行态注册表（受 g_runtime_mtx 保护），保证在 torch_npu 卸载前可按确定顺序统一销毁全部资源
+std::mutex g_runtime_mtx;
+std::vector<std::weak_ptr<PyWorkspaceHolder>> g_workspaces;
+#if defined(ASCEND_NPU)
+std::unordered_map<int32_t, std::unique_ptr<AscendGreenContextPair>> g_pairs;
+#endif
+
 struct PyWorkspaceHolder {
     ShmemWorkspace ws;
     AscendSymmLayout layout;
@@ -33,15 +42,33 @@ struct PyWorkspaceHolder {
     uint32_t num_shared_experts = 0;
     uint32_t comm_groups = 4;
     uint32_t comp_groups = 20;
+    bool released = false;
 
-    ~PyWorkspaceHolder() { ws.Destroy(); }
+    void Release(bool collective = true) {
+        if (released) {
+            return;
+        }
+        released = true;
+#if defined(ASCEND_NPU)
+        {
+            std::lock_guard<std::mutex> lk(g_runtime_mtx);
+            uintptr_t symm_ptr = reinterpret_cast<uintptr_t>(ws.local_base);
+            for (auto& kv : g_pairs) {
+                if (kv.second) {
+                    kv.second->InvalidateWorkspaceGraphs(symm_ptr);
+                }
+            }
+        }
+#endif
+        ws.Destroy(collective);
+    }
+
+    ~PyWorkspaceHolder() { Release(/*collective=*/false); }
 };
 
 #if defined(ASCEND_NPU)
 AscendGreenContextPair& GetThreadLocalGreenPair(int32_t device_id, uint32_t comm_groups) {
-    static std::mutex g_mtx;
-    static std::unordered_map<int32_t, std::unique_ptr<AscendGreenContextPair>> g_pairs;
-    std::lock_guard<std::mutex> lk(g_mtx);
+    std::lock_guard<std::mutex> lk(g_runtime_mtx);
     auto& ptr = g_pairs[device_id];
     if (!ptr) {
         ptr = std::make_unique<AscendGreenContextPair>();
@@ -95,7 +122,44 @@ std::shared_ptr<PyWorkspaceHolder> PyCreateWorkspace(
     holder->num_shared_experts = num_shared_experts;
     holder->comm_groups = comm_groups;
     holder->comp_groups = comp_groups;
+    {
+        std::lock_guard<std::mutex> lk(g_runtime_mtx);
+        g_workspaces.erase(
+            std::remove_if(g_workspaces.begin(), g_workspaces.end(),
+                           [](const std::weak_ptr<PyWorkspaceHolder>& wp) { return wp.expired(); }),
+            g_workspaces.end());
+        g_workspaces.push_back(holder);
+    }
     return holder;
+}
+
+// 统一释放全部存活对称堆工作区与 Green Context 双流/aclgraph（支持在进程退出或异常时自动调用）
+void PyCleanupRuntime(bool collective = false) {
+    std::vector<std::shared_ptr<PyWorkspaceHolder>> live;
+    {
+        std::lock_guard<std::mutex> lk(g_runtime_mtx);
+        live.reserve(g_workspaces.size());
+        for (const auto& wp : g_workspaces) {
+            if (auto sp = wp.lock()) {
+                live.push_back(std::move(sp));
+            }
+        }
+        g_workspaces.clear();
+    }
+    for (auto& h : live) {
+        if (h) {
+            h->Release(collective);
+        }
+    }
+#if defined(ASCEND_NPU)
+    std::lock_guard<std::mutex> lk(g_runtime_mtx);
+    for (auto& kv : g_pairs) {
+        if (kv.second) {
+            kv.second->Destroy();
+        }
+    }
+    g_pairs.clear();
+#endif
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> PyPrepackRoutedWeights(
@@ -144,6 +208,7 @@ void PyLaunchW8A8GcMoe(
     std::optional<torch::Tensor> w2_shared_scale,
     bool use_aclgraph) {
 #if defined(ASCEND_NPU)
+    TORCH_CHECK(holder && !holder->released, "SymmBuffer workspace has already been released");
     int32_t dev_id = y_bf16.device().index();
     aclrtStream stream = c10_npu::getCurrentNPUStream(dev_id).stream();
     uint32_t T = static_cast<uint32_t>(x_int8.size(0));
@@ -201,7 +266,9 @@ void PyLaunchW8A8GcMoe(
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     pybind11::class_<PyWorkspaceHolder, std::shared_ptr<PyWorkspaceHolder>>(m, "PyWorkspaceHolder")
-        .def_readonly("total_bytes", &PyWorkspaceHolder::layout);
+        .def_readonly("total_bytes", &PyWorkspaceHolder::layout)
+        .def_readonly("released", &PyWorkspaceHolder::released)
+        .def("release", &PyWorkspaceHolder::Release, pybind11::arg("collective") = true);
     pybind11::class_<AscendSymmLayout>(m, "AscendSymmLayout")
         .def_readonly("total_symm_bytes", &AscendSymmLayout::total_symm_bytes);
 
@@ -209,4 +276,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("create_workspace", &PyCreateWorkspace);
     m.def("prepack_routed_weights", &PyPrepackRoutedWeights);
     m.def("launch_w8a8_gc_moe", &PyLaunchW8A8GcMoe);
+    m.def("cleanup_runtime", &PyCleanupRuntime, pybind11::arg("collective") = false);
 }

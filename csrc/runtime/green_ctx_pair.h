@@ -100,6 +100,7 @@ struct GraphCacheEntry {
 // 管理单 Die 上的 Green Context 等价通信流（Stream A）与计算流（Stream B）及 aclgraph 缓存
 class AscendGreenContextPair {
 public:
+    int32_t device_id = -1;
     aclrtStream comm_stream = nullptr;
     aclrtStream comp_stream = nullptr;
     aclrtEvent ev_fork = nullptr;
@@ -114,7 +115,14 @@ public:
     uint32_t comp_aivs = 40;
     bool initialized = false;
 
-    void Init(int32_t device_id, uint32_t requested_comm_groups = 4);
+    AscendGreenContextPair() = default;
+    ~AscendGreenContextPair() { Destroy(); }
+    AscendGreenContextPair(const AscendGreenContextPair&) = delete;
+    AscendGreenContextPair& operator=(const AscendGreenContextPair&) = delete;
+
+    void Init(int32_t dev_id, uint32_t requested_comm_groups = 4);
+    // 清理绑定到即将释放的对称堆基址上的 aclgraph 静态图与常驻 Tiling，防止悬空显存访问
+    void InvalidateWorkspaceGraphs(uintptr_t symm_base);
     void Destroy();
 
     void Execute(const LaunchRoleArgs& args, aclrtStream caller_stream, bool use_graph = true);

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import atexit
+import gc
 import os
 from typing import Optional, Tuple
 
@@ -11,19 +13,117 @@ import torch.nn.functional as F
 
 from .layout import AscendGCBufferLayout
 
+_EXT_MOD = None
+_ATEXIT_REGISTERED = False
+
+
+def _atexit_cleanup() -> None:
+    """进程退出兜底钩子（先于 torch_npu 卸载 AscendCL 执行，非集合路径防互等卡死）。"""
+    global _EXT_MOD
+    if _EXT_MOD is not None and hasattr(_EXT_MOD, "cleanup_runtime"):
+        try:
+            _EXT_MOD.cleanup_runtime(False)
+        except Exception:
+            pass
+
 
 def _load_ext():
-    """延迟加载已编译的 ascend_gc_moe_ext C++/Pybind11 NPU 扩展库。"""
-    import ascend_gc_moe_ext  # compiled C++ / Pybind11 NPU extension
-    return ascend_gc_moe_ext
+    """延迟加载已编译的 ascend_gc_moe_ext C++/Pybind11 NPU 扩展库并挂载退出清理钩子。"""
+    global _EXT_MOD, _ATEXIT_REGISTERED
+    if _EXT_MOD is None:
+        import ascend_gc_moe_ext  # compiled C++ / Pybind11 NPU extension
+        _EXT_MOD = ascend_gc_moe_ext
+    if not _ATEXIT_REGISTERED:
+        atexit.register(_atexit_cleanup)
+        _ATEXIT_REGISTERED = True
+    return _EXT_MOD
 
 
 class AscendGCSymmBuffer:
-    """持有底层 cann-shmem 对称内存句柄及对应张量布局的封装类。"""
+    """持有底层 cann-shmem 对称内存句柄及对应张量布局的封装类（支持 with 上下文自动释放）。"""
 
     def __init__(self, ext_holder, layout: AscendGCBufferLayout) -> None:
         self._holder = ext_holder
         self.layout = layout
+        self._released = False
+
+    @property
+    def is_released(self) -> bool:
+        return bool(self._released or getattr(self._holder, "released", False))
+
+    def release(self, collective: bool = True) -> None:
+        """幂等释放对称显存、关联 aclgraph 缓存及 SHMEM 句柄。"""
+        if self._released:
+            return
+        self._released = True
+        holder = self._holder
+        if holder is not None and hasattr(holder, "release"):
+            try:
+                holder.release(collective)
+            finally:
+                self._holder = None
+        else:
+            self._holder = None
+
+    def close(self) -> None:
+        self.release(collective=True)
+
+    def __enter__(self) -> "AscendGCSymmBuffer":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        # 正常退出按集合 barrier 有序释放；异常中断时跳过 barrier 防止其余卡互等死锁
+        self.release(collective=(exc_type is None))
+
+    def __del__(self) -> None:
+        try:
+            self.release(collective=False)
+        except Exception:
+            pass
+
+
+def release_resources(
+    symm_buf: Optional[AscendGCSymmBuffer] = None,
+    *,
+    collective: bool = True,
+    empty_cache: bool = True,
+    destroy_process_group: bool = False,
+) -> None:
+    """任务完成后一键同步并自动释放 NPU 流、aclgraph、cann-shmem 对称堆、HBM 缓存与 HCCL 通信组。"""
+    if hasattr(torch, "npu"):
+        try:
+            if torch.npu.is_available():
+                torch.npu.synchronize()
+        except Exception:
+            pass
+
+    if symm_buf is not None:
+        try:
+            symm_buf.release(collective=collective)
+        except Exception:
+            pass
+
+    if _EXT_MOD is not None and hasattr(_EXT_MOD, "cleanup_runtime"):
+        try:
+            _EXT_MOD.cleanup_runtime(collective)
+        except Exception:
+            pass
+
+    gc.collect()
+
+    if empty_cache and hasattr(torch, "npu"):
+        try:
+            if torch.npu.is_available():
+                torch.npu.empty_cache()
+        except Exception:
+            pass
+
+    if destroy_process_group:
+        try:
+            if dist.is_available() and dist.is_initialized():
+                dist.destroy_process_group()
+        except Exception:
+            pass
 
 
 def get_symm_buffer_for_gc_moe(
@@ -119,6 +219,8 @@ def w8a8_gc_moe(
     use_aclgraph: bool = True,
 ) -> torch.Tensor:
     """下发 W8A8 Green Context 融合 MoE 算子（Mode A 默认开启 aclgraph 图捕获重放）。"""
+    if symm_buf.is_released:
+        raise RuntimeError("AscendGCSymmBuffer 已释放，请勿重复使用")
     ext = _load_ext()
     ext.launch_w8a8_gc_moe(
         symm_buf._holder,

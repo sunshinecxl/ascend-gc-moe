@@ -67,21 +67,47 @@ void ShmemWorkspace::InitializeHeaderZero() const {
 #endif
 }
 
-void ShmemWorkspace::Destroy() {
-    if (!local_base) return;
+void ShmemWorkspace::Destroy(bool collective) {
+    if (!local_base && !owns_shmem) {
+        total_bytes = 0;
+        peer_bases.clear();
+        return;
+    }
 #if defined(ASCEND_NPU)
-    aclshmem_barrier_all();
-    aclshmem_free(local_base);
+    if (device_id >= 0) {
+        aclrtSetDevice(device_id);
+        aclrtSynchronizeDevice();
+    }
+    // 仅在全体 Rank 有序退出时执行跨卡 barrier，异常或中断路径跳过集合屏障防止单卡挂死拖累其余卡释放
+    if (collective && local_base != nullptr) {
+        aclshmem_barrier_all();
+    }
+    if (local_base != nullptr) {
+        aclshmem_free(local_base);
+        local_base = nullptr;
+    }
     if (owns_shmem) {
         aclshmem_finalize();
+        owns_shmem = false;
     }
 #elif defined(ASCENDC_CPU_DEBUG)
-    AscendC::GmFree(local_base);
+    (void)collective;
+    if (local_base != nullptr) {
+        AscendC::GmFree(local_base);
+        local_base = nullptr;
+    }
+    owns_shmem = false;
 #else
-    std::free(local_base);
+    (void)collective;
+    if (local_base != nullptr) {
+        std::free(local_base);
+        local_base = nullptr;
+    }
+    owns_shmem = false;
 #endif
-    local_base = nullptr;
     total_bytes = 0;
+    peer_bases.clear();
+    device_id = -1;
 }
 
 std::vector<uint8_t> ShmemGenerateUniqueId() {
@@ -132,27 +158,35 @@ ShmemWorkspace CreateShmemWorkspace(
     aclshmemx_init_attr_t attr{};
     CallSetAttrUniqueIdArgs(aclshmemx_set_attr_uniqueid_args, rank, world_size, heap_bytes, &uid, &attr, 0);
 
+    aclrtGetDevice(&ws.device_id);
+
     int ret = aclshmemx_init_attr(ACLSHMEMX_INIT_WITH_UNIQUEID, &attr);
     if (ret != 0) {
         throw std::runtime_error("aclshmemx_init_attr failed: " + std::to_string(ret));
     }
     ws.owns_shmem = true;
 
-    void* ptr = aclshmem_malloc(symm_bytes);
-    if (!ptr) {
-        throw std::runtime_error("aclshmem_malloc failed");
-    }
-    ws.local_base = static_cast<uint8_t*>(ptr);
-    aclshmem_barrier_all();
-
-    for (int pe = 0; pe < world_size; ++pe) {
-        void* p = aclshmem_ptr(ws.local_base, pe);
-        if (!p) {
-            throw std::runtime_error("aclshmem_ptr returned null (check single-910C HCCS/UB direct peer mapping)");
+    try {
+        void* ptr = aclshmem_malloc(symm_bytes);
+        if (!ptr) {
+            throw std::runtime_error("aclshmem_malloc failed");
         }
-        ws.peer_bases[pe] = reinterpret_cast<uint64_t>(p);
+        ws.local_base = static_cast<uint8_t*>(ptr);
+        aclshmem_barrier_all();
+
+        for (int pe = 0; pe < world_size; ++pe) {
+            void* p = aclshmem_ptr(ws.local_base, pe);
+            if (!p) {
+                throw std::runtime_error("aclshmem_ptr returned null (check single-910C HCCS/UB direct peer mapping)");
+            }
+            ws.peer_bases[pe] = reinterpret_cast<uint64_t>(p);
+        }
+        ws.InitializeHeaderZero();
+    } catch (...) {
+        // 初始化后续分配或映射失败时立即非集合回收 SHMEM 与显存，防止半初始化句柄泄露
+        ws.Destroy(/*collective=*/false);
+        throw;
     }
-    ws.InitializeHeaderZero();
 #else
     (void)unique_id_bytes;
 #if defined(ASCENDC_CPU_DEBUG)

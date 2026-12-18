@@ -178,3 +178,20 @@ bash scripts/build_cann_cpu.sh
 | `SOC_VERSION` | 自动通过 `acl.get_soc_name()` 探测 | 目标芯片型号，如 `Ascend910_93`（910C）或 `Ascend910B1` |
 | `GC_MOE_ASCEND_MODE` | `A` | `A` = 双流 `aclrtSetStreamResLimit` + `aclgraph`；`B` = 单根空间切分模式 |
 | `GC_MOE_ASCEND_COMM_GROUPS` | `4` | 通信分区占用的核组数（对应 `2 * 4 = 8 AIV`，计算分区保留 `20 AIC + 40 AIV`） |
+
+---
+
+## 五、 资源自动释放机制
+
+项目在 C++ 运行时与 Python 用户态均内置了多层确定性自动清理机制，防止任务完成或异常退出后残留 NPU HBM、`aclgraph` 静态图、流事件或 `cann-shmem` 对称堆句柄：
+
+1. **Python 上下文管理器（推荐用法）**：
+   ```python
+   with ascend_gc_moe.get_symm_buffer_for_gc_moe(...) as symm_buf:
+       ascend_gc_moe.w8a8_gc_moe(..., symm_buf=symm_buf)
+   # 正常退出时自动执行集合同步并注销关联 aclgraph 与 SHMEM 堆；异常退出跳过集合栅栏防止其余卡互等卡死
+   ```
+2. **显式一键清理接口**：
+   调用 `ascend_gc_moe.release_resources(symm_buf, collective=True, empty_cache=True, destroy_process_group=True)`，按 **同步 NPU → 注销绑定 `aclgraph` → 释放 `cann-shmem` 对称堆 → 销毁 Green Context 双流/事件/Tiling 环 → `torch.npu.empty_cache()` → 销毁 HCCL 通信组** 的严格顺序释放全部资源。
+3. **进程退出自动兜底（`atexit` + C++ RAII）**：
+   扩展加载时自动注册先于 `torch_npu` 卸载的 `atexit` 钩子调用 `cleanup_runtime(false)`；Stage-0 探针 `tests/probe_green_context.cpp` 亦采用 `NpuProbeGuard` RAII 守卫确保所有返回路径零泄露。

@@ -2,17 +2,21 @@
 
 from .layout import AscendGCBufferLayout, compute_ring_capacity
 from .ops import (
+    AscendGCSymmBuffer,
     get_symm_buffer_for_gc_moe,
     reference_w8a8_moe_forward,
+    release_resources,
     transform_weights_for_gc_moe,
     w8a8_gc_moe,
 )
 
 __all__ = [
     "AscendGCBufferLayout",
+    "AscendGCSymmBuffer",
     "compute_ring_capacity",
     "get_symm_buffer_for_gc_moe",
     "transform_weights_for_gc_moe",
     "w8a8_gc_moe",
+    "release_resources",
     "reference_w8a8_moe_forward",
 ]

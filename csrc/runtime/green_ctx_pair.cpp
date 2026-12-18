@@ -38,78 +38,125 @@ static void CheckAcl(aclError err, const char* msg) {
     }
 }
 
-void AscendGreenContextPair::Init(int32_t device_id, uint32_t requested_comm_groups) {
+void AscendGreenContextPair::Init(int32_t dev_id, uint32_t requested_comm_groups) {
     if (initialized) {
         return;
     }
-    CheckAcl(aclrtSetDevice(device_id), "aclrtSetDevice failed");
-    CheckAcl(aclrtGetDeviceResLimit(device_id, ACL_RT_DEV_RES_CUBE_CORE, &total_aic),
-             "aclrtGetDeviceResLimit CUBE failed");
-    CheckAcl(aclrtGetDeviceResLimit(device_id, ACL_RT_DEV_RES_VECTOR_CORE, &total_aiv),
-             "aclrtGetDeviceResLimit VECTOR failed");
+    device_id = dev_id;
+    try {
+        CheckAcl(aclrtSetDevice(dev_id), "aclrtSetDevice failed");
+        CheckAcl(aclrtGetDeviceResLimit(dev_id, ACL_RT_DEV_RES_CUBE_CORE, &total_aic),
+                 "aclrtGetDeviceResLimit CUBE failed");
+        CheckAcl(aclrtGetDeviceResLimit(dev_id, ACL_RT_DEV_RES_VECTOR_CORE, &total_aiv),
+                 "aclrtGetDeviceResLimit VECTOR failed");
 
-    if (total_aic == 0 || total_aiv != 2u * total_aic) {
-        throw std::runtime_error("Expected 1:2 AIC:AIV core group topology on Ascend 910C");
-    }
-    if (requested_comm_groups == 0 || requested_comm_groups >= total_aic) {
-        throw std::runtime_error("Invalid requested_comm_groups for even core-group split");
-    }
-
-    // 偶核组对齐切分规则：保证计算分区持有完整的 (1 AIC + 2 AIV) 核组以保持 CrossCoreSetFlag<0x2> 有效
-    g_comm = requested_comm_groups;
-    uint32_t g_comp = total_aic - g_comm;
-    comm_aivs = 2u * g_comm;
-    comp_aics = g_comp;
-    comp_aivs = 2u * g_comp;
-
-    // 优先使用 FAST_LAUNCH | FAST_SYNC 降低内核下发延迟，不支持时自动回退标准 aclrtCreateStream
-    auto create_fast_stream = [](aclrtStream* s, const char* err_msg) {
-        aclError err = aclrtCreateStreamWithConfig(s, 0, ACL_STREAM_FAST_LAUNCH | ACL_STREAM_FAST_SYNC);
-        if (err != ACL_SUCCESS) {
-            err = aclrtCreateStream(s);
+        if (total_aic == 0 || total_aiv != 2u * total_aic) {
+            throw std::runtime_error("Expected 1:2 AIC:AIV core group topology on Ascend 910C");
         }
-        CheckAcl(err, err_msg);
-    };
-    create_fast_stream(&comm_stream, "Create comm_stream failed");
-    create_fast_stream(&comp_stream, "Create comp_stream failed");
+        if (requested_comm_groups == 0 || requested_comm_groups >= total_aic) {
+            throw std::runtime_error("Invalid requested_comm_groups for even core-group split");
+        }
 
-    CheckAcl(aclrtSetStreamResLimit(comm_stream, ACL_RT_DEV_RES_CUBE_CORE, 0),
-             "Set comm_stream CUBE limit failed");
-    CheckAcl(aclrtSetStreamResLimit(comm_stream, ACL_RT_DEV_RES_VECTOR_CORE, comm_aivs),
-             "Set comm_stream VECTOR limit failed");
+        // 偶核组对齐切分规则：保证计算分区持有完整的 (1 AIC + 2 AIV) 核组以保持 CrossCoreSetFlag<0x2> 有效
+        g_comm = requested_comm_groups;
+        uint32_t g_comp = total_aic - g_comm;
+        comm_aivs = 2u * g_comm;
+        comp_aics = g_comp;
+        comp_aivs = 2u * g_comp;
 
-    CheckAcl(aclrtSetStreamResLimit(comp_stream, ACL_RT_DEV_RES_CUBE_CORE, comp_aics),
-             "Set comp_stream CUBE limit failed");
-    CheckAcl(aclrtSetStreamResLimit(comp_stream, ACL_RT_DEV_RES_VECTOR_CORE, comp_aivs),
-             "Set comp_stream VECTOR limit failed");
+        // 优先使用 FAST_LAUNCH | FAST_SYNC 降低内核下发延迟，不支持时自动回退标准 aclrtCreateStream
+        auto create_fast_stream = [](aclrtStream* s, const char* err_msg) {
+            aclError err = aclrtCreateStreamWithConfig(s, 0, ACL_STREAM_FAST_LAUNCH | ACL_STREAM_FAST_SYNC);
+            if (err != ACL_SUCCESS) {
+                err = aclrtCreateStream(s);
+            }
+            CheckAcl(err, err_msg);
+        };
+        create_fast_stream(&comm_stream, "Create comm_stream failed");
+        create_fast_stream(&comp_stream, "Create comp_stream failed");
 
-    // 回读核资源配额校验证实隔离已生效（对标 CUDA cuGreenCtxGetDevResource 校验）
-    uint32_t act_comm_aiv = 0, act_comp_aic = 0, act_comp_aiv = 0;
-    CheckAcl(aclrtGetStreamResLimit(comm_stream, ACL_RT_DEV_RES_VECTOR_CORE, &act_comm_aiv),
-             "Readback comm_stream VECTOR failed");
-    CheckAcl(aclrtGetStreamResLimit(comp_stream, ACL_RT_DEV_RES_CUBE_CORE, &act_comp_aic),
-             "Readback comp_stream CUBE failed");
-    CheckAcl(aclrtGetStreamResLimit(comp_stream, ACL_RT_DEV_RES_VECTOR_CORE, &act_comp_aiv),
-             "Readback comp_stream VECTOR failed");
-    if (act_comm_aiv != comm_aivs || act_comp_aic != comp_aics || act_comp_aiv != comp_aivs) {
-        throw std::runtime_error("aclrtSetStreamResLimit alignment check failed");
+        CheckAcl(aclrtSetStreamResLimit(comm_stream, ACL_RT_DEV_RES_CUBE_CORE, 0),
+                 "Set comm_stream CUBE limit failed");
+        CheckAcl(aclrtSetStreamResLimit(comm_stream, ACL_RT_DEV_RES_VECTOR_CORE, comm_aivs),
+                 "Set comm_stream VECTOR limit failed");
+
+        CheckAcl(aclrtSetStreamResLimit(comp_stream, ACL_RT_DEV_RES_CUBE_CORE, comp_aics),
+                 "Set comp_stream CUBE limit failed");
+        CheckAcl(aclrtSetStreamResLimit(comp_stream, ACL_RT_DEV_RES_VECTOR_CORE, comp_aivs),
+                 "Set comp_stream VECTOR limit failed");
+
+        // 回读核资源配额校验证实隔离已生效（对标 CUDA cuGreenCtxGetDevResource 校验）
+        uint32_t act_comm_aiv = 0, act_comp_aic = 0, act_comp_aiv = 0;
+        CheckAcl(aclrtGetStreamResLimit(comm_stream, ACL_RT_DEV_RES_VECTOR_CORE, &act_comm_aiv),
+                 "Readback comm_stream VECTOR failed");
+        CheckAcl(aclrtGetStreamResLimit(comp_stream, ACL_RT_DEV_RES_CUBE_CORE, &act_comp_aic),
+                 "Readback comp_stream CUBE failed");
+        CheckAcl(aclrtGetStreamResLimit(comp_stream, ACL_RT_DEV_RES_VECTOR_CORE, &act_comp_aiv),
+                 "Readback comp_stream VECTOR failed");
+        if (act_comm_aiv != comm_aivs || act_comp_aic != comp_aics || act_comp_aiv != comp_aivs) {
+            throw std::runtime_error("aclrtSetStreamResLimit alignment check failed");
+        }
+
+        CheckAcl(aclrtCreateEventWithFlag(&ev_fork, ACL_EVENT_SYNC), "Create ev_fork failed");
+        CheckAcl(aclrtCreateEventWithFlag(&ev_disp_done, ACL_EVENT_SYNC), "Create ev_disp_done failed");
+        CheckAcl(aclrtCreateEventWithFlag(&ev_comp_done, ACL_EVENT_SYNC), "Create ev_comp_done failed");
+
+        // 预分配 Eager 态 Tiling 环形缓冲区（Host 锁页 + Device 固定槽位），杜绝异步拷贝读取栈变量
+        CheckAcl(aclrtMalloc(&eager_tiling_dev_ring_, kEagerTilingSlots * kTilingSlotStride, ACL_MEM_MALLOC_HUGE_FIRST),
+                 "aclrtMalloc eager_tiling_dev_ring failed");
+        CheckAcl(aclrtMallocHost(&eager_tiling_host_ring_, kEagerTilingSlots * kTilingSlotStride),
+                 "aclrtMallocHost eager_tiling_host_ring failed");
+        initialized = true;
+    } catch (...) {
+        // 初始化中途任一步失败时自动回收已分配的流、事件与缓冲，防止残留泄露
+        Destroy();
+        throw;
     }
+}
 
-    CheckAcl(aclrtCreateEventWithFlag(&ev_fork, ACL_EVENT_SYNC), "Create ev_fork failed");
-    CheckAcl(aclrtCreateEventWithFlag(&ev_disp_done, ACL_EVENT_SYNC), "Create ev_disp_done failed");
-    CheckAcl(aclrtCreateEventWithFlag(&ev_comp_done, ACL_EVENT_SYNC), "Create ev_comp_done failed");
-
-    // 预分配 Eager 态 Tiling 环形缓冲区（Host 锁页 + Device 固定槽位），杜绝异步拷贝读取栈变量
-    CheckAcl(aclrtMalloc(&eager_tiling_dev_ring_, kEagerTilingSlots * kTilingSlotStride, ACL_MEM_MALLOC_HUGE_FIRST),
-             "aclrtMalloc eager_tiling_dev_ring failed");
-    CheckAcl(aclrtMallocHost(&eager_tiling_host_ring_, kEagerTilingSlots * kTilingSlotStride),
-             "aclrtMallocHost eager_tiling_host_ring failed");
-    initialized = true;
+void AscendGreenContextPair::InvalidateWorkspaceGraphs(uintptr_t symm_base) {
+    if (symm_base == 0 || graph_cache_.empty()) {
+        return;
+    }
+    if (device_id >= 0) {
+        aclrtSetDevice(device_id);
+    }
+    if (comm_stream != nullptr) {
+        aclrtSynchronizeStream(comm_stream);
+    }
+    if (comp_stream != nullptr) {
+        aclrtSynchronizeStream(comp_stream);
+    }
+    for (auto it = graph_cache_.begin(); it != graph_cache_.end();) {
+        if (it->first.symm_base == symm_base) {
+            if (it->second.graph != nullptr) {
+                aclmdlRIDestroy(it->second.graph);
+            }
+            if (it->second.dev_tiling != nullptr) {
+                aclrtFree(it->second.dev_tiling);
+            }
+            it = graph_cache_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void AscendGreenContextPair::Destroy() {
-    if (!initialized) {
+    if (!initialized && comm_stream == nullptr && comp_stream == nullptr &&
+        ev_fork == nullptr && ev_disp_done == nullptr && ev_comp_done == nullptr &&
+        eager_tiling_dev_ring_ == nullptr && eager_tiling_host_ring_ == nullptr &&
+        graph_cache_.empty()) {
         return;
+    }
+    if (device_id >= 0) {
+        aclrtSetDevice(device_id);
+    }
+    if (comm_stream != nullptr) {
+        aclrtSynchronizeStream(comm_stream);
+    }
+    if (comp_stream != nullptr) {
+        aclrtSynchronizeStream(comp_stream);
     }
     for (auto& kv : graph_cache_) {
         if (kv.second.graph != nullptr) {
@@ -131,6 +178,7 @@ void AscendGreenContextPair::Destroy() {
     if (comp_stream) aclrtDestroyStream(comp_stream);
     comm_stream = comp_stream = nullptr;
     ev_fork = ev_disp_done = ev_comp_done = nullptr;
+    device_id = -1;
     initialized = false;
 }
 

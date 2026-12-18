@@ -137,6 +137,7 @@ def build_extensions():
         *kernel_lib_dirs,
     ]
     extra_link_args = [
+        "-Wl,--disable-new-dtags",
         f"-Wl,-rpath,{shmem_lib_dir}",
         f"-Wl,-rpath,{torch_npu_dir / 'lib'}",
     ]

@@ -106,6 +106,9 @@ if ! configure_and_build "${KERNEL_LIB_TYPE}"; then
 fi
 
 cd "${BUILD_DIR}"
+# 确保运行时能立即找到刚编出的 libgc_moe_kernels.so 与 cann-shmem 动态库
+export LD_LIBRARY_PATH="${BUILD_DIR}/lib:${BUILD_DIR}:${BUILD_DIR}/lib64${SHMEM_HOME:+:${SHMEM_HOME}/shmem/lib:${SHMEM_HOME}/lib:${SHMEM_HOME}/lib64}:${LD_LIBRARY_PATH:-}"
+
 echo "=== [Step 1] Running Stage-0 Green Context Co-Residency Probe on Ascend 910C ==="
 PROBE_BIN=""
 if [[ -x "./probe_green_context_npu" ]]; then
@@ -123,11 +126,86 @@ PROBE_RC=$?
 set -e
 if [[ "${PROBE_RC}" -eq 0 ]]; then
   echo "[Step 1 PASS] Mode A dual-stream co-residency verified!"
+elif [[ "${PROBE_RC}" -eq 1 ]]; then
+  echo "[WARN] Stage-0 probe reported OverlapRatio <= 85% (exit 1). Recommended fallback: export GC_MOE_ASCEND_MODE=B" >&2
 else
-  echo "[WARN] Stage-0 probe exited with code ${PROBE_RC} (OverlapRatio <= 85%). Recommended fallback: export GC_MOE_ASCEND_MODE=B" >&2
+  echo "[ERROR] Stage-0 probe failed to execute (exit ${PROBE_RC})" >&2
+  exit "${PROBE_RC}"
 fi
+
+echo "=== [Step 2] Discovering Python environment with torch + torch_npu ==="
+resolve_torch_npu_python() {
+  if [[ -n "${GC_MOE_PYTHON:-}" ]]; then
+    if [[ -x "${GC_MOE_PYTHON}" ]] && ASCEND_SLOG_PRINT_TO_STDOUT=0 "${GC_MOE_PYTHON}" -c "import torch, torch_npu" >/dev/null 2>&1; then
+      echo "${GC_MOE_PYTHON}"
+      return 0
+    fi
+    echo "[ERROR] 指定的 GC_MOE_PYTHON=${GC_MOE_PYTHON} 不存在或无法导入 torch / torch_npu！" >&2
+    return 1
+  fi
+
+  local -a cands=(
+    "$(command -v python3 2>/dev/null || true)"
+    "$(command -v python 2>/dev/null || true)"
+    "${CONDA_PREFIX:+${CONDA_PREFIX}/bin/python3}"
+    "/usr/local/bin/python3"
+    /usr/local/python*/bin/python3
+    /root/miniconda3/envs/*/bin/python3
+    /root/anaconda3/envs/*/bin/python3
+    /root/miniforge3/envs/*/bin/python3
+    /root/miniconda3/bin/python3
+    /root/anaconda3/bin/python3
+    /root/miniforge3/bin/python3
+    /home/cxl/miniconda3/envs/*/bin/python3
+    /home/cxl/anaconda3/envs/*/bin/python3
+    /home/cxl/miniforge3/envs/*/bin/python3
+    /home/cxl/miniconda3/bin/python3
+    /home/cxl/anaconda3/bin/python3
+    /home/cxl/miniforge3/bin/python3
+    /home/*/*conda*/envs/*/bin/python3
+    /home/*/*conda*/bin/python3
+    /opt/conda/envs/*/bin/python3
+    /opt/conda/bin/python3
+    /usr/local/*conda*/envs/*/bin/python3
+    /usr/local/*conda*/bin/python3
+    /root/*venv*/bin/python3
+    /home/cxl/*venv*/bin/python3
+    /opt/*venv*/bin/python3
+    /usr/bin/python3*
+  )
+
+  local cand
+  local seen=""
+  for cand in "${cands[@]}"; do
+    [[ -n "${cand}" && -x "${cand}" && ! -d "${cand}" ]] || continue
+    case ":${seen}:" in
+      *":${cand}:"*) continue ;;
+    esac
+    seen="${seen}:${cand}"
+    if ASCEND_SLOG_PRINT_TO_STDOUT=0 "${cand}" -c "import torch, torch_npu" >/dev/null 2>&1; then
+      echo "${cand}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+PYTHON_BIN=""
+if ! PYTHON_BIN="$(resolve_torch_npu_python)"; then
+  echo "[ERROR] 未在当前 PATH 或常见 Conda/Python 目录中找到可导入 torch 和 torch_npu 的解释器！" >&2
+  echo "请先激活你的 PyTorch-NPU 环境（例如：conda activate <你的环境名>），或显式指定解释器重试：" >&2
+  echo "  GC_MOE_PYTHON=/path/to/your/python3 bash scripts/build_npu.sh" >&2
+  exit 1
+fi
+
+PYTHON_BIN_DIR="$(dirname "${PYTHON_BIN}")"
+export PATH="${PYTHON_BIN_DIR}:${PATH}"
+echo "=== [Step 2] Using Python: ${PYTHON_BIN} ==="
+ASCEND_SLOG_PRINT_TO_STDOUT=0 "${PYTHON_BIN}" -c "import torch, torch_npu; print('torch=' + torch.__version__, 'torch_npu=' + torch_npu.__version__)"
 
 echo "=== [Step 2] Building ascend_gc_moe_ext torch_npu extension ==="
 cd "${ROOT}"
 export MAX_JOBS="${BUILD_JOBS}"
-ASCEND_NPU=1 python3 -m pip install --no-build-isolation --no-deps -e .
+ASCEND_NPU=1 "${PYTHON_BIN}" -m pip install --no-build-isolation --no-deps -e .
+ASCEND_SLOG_PRINT_TO_STDOUT=0 "${PYTHON_BIN}" -c "import ascend_gc_moe, ascend_gc_moe_ext; print('[Step 2 PASS] ascend_gc_moe_ext loaded:', ascend_gc_moe_ext.__file__)"
+echo "=== [Ready] 下一步请使用以下命令运行 EP16 验证与基准（torchrun: ${PYTHON_BIN_DIR}/torchrun） ==="

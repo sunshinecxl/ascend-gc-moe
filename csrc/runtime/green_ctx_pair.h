@@ -9,6 +9,7 @@
 
 #if defined(ASCEND_NPU)
 #include "acl/acl.h"
+#include "acl/acl_mdl.h"
 #include "acl/acl_rt.h"
 #endif
 

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -137,10 +138,10 @@ void PyLaunchW8A8GcMoe(
     torch::Tensor w2_routed_nz,
     torch::Tensor w1_routed_scale,
     torch::Tensor w2_routed_scale,
-    c10::optional<torch::Tensor> w1_shared_nz,
-    c10::optional<torch::Tensor> w2_shared_nz,
-    c10::optional<torch::Tensor> w1_shared_scale,
-    c10::optional<torch::Tensor> w2_shared_scale,
+    std::optional<torch::Tensor> w1_shared_nz,
+    std::optional<torch::Tensor> w2_shared_nz,
+    std::optional<torch::Tensor> w1_shared_scale,
+    std::optional<torch::Tensor> w2_shared_scale,
     bool use_aclgraph) {
 #if defined(ASCEND_NPU)
     int32_t dev_id = y_bf16.device().index();

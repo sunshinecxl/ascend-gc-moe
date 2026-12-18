@@ -480,6 +480,9 @@ elseif(RUN_MODE STREQUAL "npu")
     else()
         find_package(ASC REQUIRED)
     endif()
+    # ascendc.cmake 内部默认开启 CMAKE_SKIP_RPATH=TRUE，此处显式恢复以确保本地探针可执行文件写入 RPATH
+    set(CMAKE_SKIP_RPATH FALSE)
+    set(CMAKE_SKIP_BUILD_RPATH FALSE)
 
     # 将全部 6 个 Ascend C 核函数整合进单一 ascendc_library 目标，默认使用 SHARED（匹配 vllm-ascend 在 CANN 8.5 + 910C 实测规范，
     # 自动对 <target>_host ExternalProject 注入 -fPIC 并规避多 ascendc_library 实例导致的 function.cmake 冲突）
@@ -540,6 +543,15 @@ elseif(RUN_MODE STREQUAL "npu")
     target_link_directories(probe_green_context_npu PRIVATE ${_probe_lib_dirs})
     set_target_properties(probe_green_context_npu PROPERTIES
         BUILD_RPATH "${CMAKE_BINARY_DIR};${CMAKE_BINARY_DIR}/lib;${CMAKE_BINARY_DIR}/lib64;${ASCEND_HOME_PATH}/lib64;${ASCEND_HOME_PATH}/runtime/lib64;${ASCEND_HOME_PATH}/aarch64-linux/lib64"
+    )
+    # 通过链接器直传 -Wl,-rpath 与 --disable-new-dtags，绕过任何 CMake RPATH 裁剪规则
+    target_link_options(probe_green_context_npu PRIVATE
+        "-Wl,--disable-new-dtags"
+        "-Wl,-rpath,${CMAKE_BINARY_DIR}/lib"
+        "-Wl,-rpath,${CMAKE_BINARY_DIR}"
+        "-Wl,-rpath,${ASCEND_HOME_PATH}/lib64"
+        "-Wl,-rpath,${ASCEND_HOME_PATH}/runtime/lib64"
+        "-Wl,-rpath,${ASCEND_HOME_PATH}/aarch64-linux/lib64"
     )
     target_link_libraries(probe_green_context_npu PRIVATE gc_moe_kernels ${_probe_extra_libs})
 endif()

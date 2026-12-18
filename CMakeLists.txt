@@ -3,6 +3,8 @@ project(ascend_gc_moe LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# NPU 算子静态库需带 -fPIC，确保能被链接进 torch_npu C++ 扩展共享库
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # RUN_MODE 运行模式说明：
 #   sim -> HOST_NATIVE_SIM（零依赖 C++17 多线程达芬奇架构仿真）
@@ -375,25 +377,76 @@ elseif(RUN_MODE STREQUAL "npu")
     message(STATUS ">>> Building ascend_gc_moe in CANN 8.5.2 ASCEND_NPU (dav-c220 / 910C) mode <<<")
     ascend_gc_resolve_cann_paths()
 
-    set(_shmem_home "")
-    if(DEFINED SHMEM_HOME AND EXISTS "${SHMEM_HOME}")
-        set(_shmem_home "${SHMEM_HOME}")
-    elseif(DEFINED ENV{SHMEM_HOME} AND EXISTS "$ENV{SHMEM_HOME}")
-        set(_shmem_home "$ENV{SHMEM_HOME}")
-    elseif(DEFINED ENV{ACLSHMEM_HOME_PATH} AND EXISTS "$ENV{ACLSHMEM_HOME_PATH}")
-        set(_shmem_home "$ENV{ACLSHMEM_HOME_PATH}")
-    elseif(EXISTS "${ASCEND_HOME_PATH}/shmem")
-        set(_shmem_home "${ASCEND_HOME_PATH}/shmem")
-    else()
-        set(_shmem_home "/usr/local/Ascend/cann-shmem")
-    endif()
-    set(SHMEM_HOME "${_shmem_home}" CACHE PATH "cann-shmem root directory" FORCE)
+    # 单机 910C 16-Die HCCS 场景下 Device 核默认通过 peer_bases 直接执行 MTE/DCCI 访问；
+    # 如需启用设备端 aclshmem RMA 接口，可显式传入 -DUSE_ACLSHMEM_DEVICE_API=ON
+    option(USE_ACLSHMEM_DEVICE_API "Enable device-side aclshmem RMA API inside Ascend C kernels" OFF)
 
+    # 汇总 cann-shmem 安装目录候选列表（覆盖官方 SHMEM_HOME_PATH、install、latest 等布局）
+    set(_shmem_cands "")
+    foreach(_v SHMEM_HOME SHMEM_HOME_PATH)
+        if(DEFINED ${_v} AND NOT "${${_v}}" STREQUAL "" AND EXISTS "${${_v}}")
+            list(APPEND _shmem_cands "${${_v}}")
+        endif()
+    endforeach()
+    foreach(_env_v SHMEM_HOME SHMEM_HOME_PATH ACLSHMEM_HOME_PATH)
+        if(DEFINED ENV{${_env_v}} AND NOT "$ENV{${_env_v}}" STREQUAL "" AND EXISTS "$ENV{${_env_v}}")
+            list(APPEND _shmem_cands "$ENV{${_env_v}}")
+        endif()
+    endforeach()
+    list(APPEND _shmem_cands
+        "/usr/local/Ascend/shmem/latest"
+        "/usr/local/Ascend/shmem"
+        "$ENV{HOME}/Ascend/shmem/latest"
+        "$ENV{HOME}/Ascend/shmem"
+        "$ENV{HOME}/shmem/install"
+        "$ENV{HOME}/shmem/output"
+        "$ENV{HOME}/cann-shmem/install"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../shmem/install"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../cann-shmem/install"
+        "${ASCEND_HOME_PATH}/shmem"
+        "/usr/local/Ascend/cann-shmem"
+        "${ASCEND_HOME_PATH}"
+    )
+
+    set(_shmem_existing "")
+    foreach(_sc IN LISTS _shmem_cands)
+        if(EXISTS "${_sc}")
+            list(APPEND _shmem_existing "${_sc}")
+        endif()
+    endforeach()
+    list(REMOVE_DUPLICATES _shmem_existing)
+
+    find_path(ACLSHMEM_INCLUDE_DIR
+        NAMES aclshmem.h shmem.h
+        PATHS ${_shmem_existing}
+        PATH_SUFFIXES include shmem/include include/aclshmem
+        NO_DEFAULT_PATH
+    )
     find_library(ACLSHMEM_LIB
         NAMES aclshmem shmem
-        PATHS "${SHMEM_HOME}/lib" "${SHMEM_HOME}/lib64"
+        PATHS ${_shmem_existing}
+        PATH_SUFFIXES lib lib64 shmem/lib shmem/lib64
+        NO_DEFAULT_PATH
     )
-    message(STATUS "SHMEM_HOME=${SHMEM_HOME} | ACLSHMEM_LIB=${ACLSHMEM_LIB}")
+
+    set(SHMEM_HOME "" CACHE PATH "cann-shmem root directory")
+    if(ACLSHMEM_INCLUDE_DIR)
+        get_filename_component(_shmem_inc_parent "${ACLSHMEM_INCLUDE_DIR}" DIRECTORY)
+        if(_shmem_existing)
+            list(GET _shmem_existing 0 _first_shmem)
+            set(SHMEM_HOME "${_first_shmem}" CACHE PATH "cann-shmem root directory" FORCE)
+        else()
+            set(SHMEM_HOME "${_shmem_inc_parent}" CACHE PATH "cann-shmem root directory" FORCE)
+        endif()
+    endif()
+    message(STATUS "SHMEM_HOME=${SHMEM_HOME} | ACLSHMEM_INCLUDE_DIR=${ACLSHMEM_INCLUDE_DIR} | ACLSHMEM_LIB=${ACLSHMEM_LIB}")
+
+    if(USE_ACLSHMEM_DEVICE_API)
+        if(NOT ACLSHMEM_INCLUDE_DIR)
+            message(FATAL_ERROR "USE_ACLSHMEM_DEVICE_API=ON but aclshmem.h / shmem.h was not found! Please source <cann-shmem>/set_env.sh or pass -DSHMEM_HOME=<path>.")
+        endif()
+        include_directories("${ACLSHMEM_INCLUDE_DIR}")
+    endif()
 
     if(ASCENDC_CMAKE_DIR AND EXISTS "${ASCENDC_CMAKE_DIR}/ascendc.cmake")
         include("${ASCENDC_CMAKE_DIR}/ascendc.cmake")
@@ -407,19 +460,17 @@ elseif(RUN_MODE STREQUAL "npu")
         csrc/kernels/role12_spatial.cpp
         csrc/kernels/role3_finalize.cpp
     )
-    ascend_gc_kernel_defs(gc_moe_kernels ASCEND_NPU USE_ACLSHMEM_DEVICE_API ASCENDC_KERNEL_SOURCE)
-    ascend_gc_kernel_incs(gc_moe_kernels ${SHMEM_HOME}/include)
-    if(COMMAND add_ops_compile_options)
-        add_ops_compile_options(gc_moe_kernels OPTIONS --cce-aicore-arch=dav-c220 -O3)
+    if(USE_ACLSHMEM_DEVICE_API)
+        ascend_gc_kernel_defs(gc_moe_kernels ASCEND_NPU USE_ACLSHMEM_DEVICE_API ASCENDC_KERNEL_SOURCE)
+        ascend_gc_kernel_incs(gc_moe_kernels "${ACLSHMEM_INCLUDE_DIR}")
+    else()
+        ascend_gc_kernel_defs(gc_moe_kernels ASCEND_NPU ASCENDC_KERNEL_SOURCE)
     endif()
 
     ascend_gc_add_kernel_lib(probe_kernels
         csrc/kernels/probe_kernels.cpp
     )
     ascend_gc_kernel_defs(probe_kernels ASCEND_NPU ASCENDC_KERNEL_SOURCE)
-    if(COMMAND add_ops_compile_options)
-        add_ops_compile_options(probe_kernels OPTIONS --cce-aicore-arch=dav-c220 -O2)
-    endif()
 
     add_executable(probe_green_context_npu tests/probe_green_context.cpp)
     target_compile_definitions(probe_green_context_npu PRIVATE ASCEND_NPU)

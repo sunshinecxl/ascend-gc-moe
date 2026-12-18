@@ -1,7 +1,15 @@
 // cann-shmem 对称内存初始化、全对等直接映射表构建与跨运行态生命周期管理实现
 #if defined(ASCEND_NPU)
 #include "acl/acl.h"
+#if __has_include("aclshmem.h")
+#include "aclshmem.h"
+#elif __has_include("aclshmem/aclshmem.h")
+#include "aclshmem/aclshmem.h"
+#elif __has_include("shmem.h")
 #include "shmem.h"
+#else
+#error "Could not locate aclshmem.h or shmem.h. Please source <cann-shmem>/set_env.sh or set SHMEM_HOME."
+#endif
 #elif defined(ASCENDC_CPU_DEBUG)
 // 优先引入 tikicpulib.h，确保 __gm__ / GM_ADDR 等设备宏先于 gc_common.h 完成定义
 #include "tikicpulib.h"
@@ -15,6 +23,27 @@
 #include <string>
 
 namespace ascend_gc_moe {
+
+#if defined(ASCEND_NPU)
+// SFINAE 兼容 cann-shmem 不同版本的 aclshmemx_set_attr_uniqueid_args 签名（5 参新版与 4 参旧版）
+template <typename Fn>
+static auto CallSetAttrUniqueIdArgs(
+    Fn fn, int rank, int world_size, int64_t heap_bytes,
+    aclshmemx_uniqueid_t* uid, aclshmemx_init_attr_t* attr, int)
+    -> decltype(fn(rank, world_size, heap_bytes, uid, attr)) {
+    return fn(rank, world_size, heap_bytes, uid, attr);
+}
+
+template <typename Fn>
+static auto CallSetAttrUniqueIdArgs(
+    Fn fn, int rank, int world_size, int64_t heap_bytes,
+    aclshmemx_uniqueid_t* uid, aclshmemx_init_attr_t* attr, long)
+    -> decltype(fn(rank, world_size, uid, attr)) {
+    int r = fn(rank, world_size, uid, attr);
+    attr->local_mem_size = heap_bytes;
+    return r;
+}
+#endif
 
 void ShmemWorkspace::InitializeHeaderZero() const {
     if (!local_base || total_bytes < sizeof(AscendSymmHeader)) {
@@ -89,11 +118,21 @@ ShmemWorkspace CreateShmemWorkspace(
     aclshmemx_uniqueid_t uid{};
     std::memcpy(&uid, unique_id_bytes.data(), sizeof(aclshmemx_uniqueid_t));
 
-    aclshmemx_init_attr_t attr{};
-    aclshmemx_set_attr_uniqueid_args(rank, world_size, &uid, &attr);
-    attr.local_mem_size = symm_bytes;
+    // 单机可信内网默认关闭 TLS 证书校验（避免无证书配置时初始化失败），显式设 GC_MOE_SHMEM_ENABLE_TLS=1 可启用
+    const char* tls_env = std::getenv("GC_MOE_SHMEM_ENABLE_TLS");
+    if (tls_env == nullptr || std::strcmp(tls_env, "1") != 0) {
+        aclshmemx_set_conf_store_tls(false, nullptr, 0);
+    }
 
-    int ret = aclshmemx_init_attr(ACLSHMEMX_BOOTSTRAP_UNIQUEID, &attr);
+    // 对称堆按 2MB 对齐并预留 16MB 内部元数据余量，确保 aclshmem_malloc 分配成功
+    constexpr size_t kTwoMB = 2ULL * 1024ULL * 1024ULL;
+    constexpr size_t kHeapHeadroom = 16ULL * 1024ULL * 1024ULL;
+    int64_t heap_bytes = static_cast<int64_t>(AlignUpSize(symm_bytes + kHeapHeadroom, kTwoMB));
+
+    aclshmemx_init_attr_t attr{};
+    CallSetAttrUniqueIdArgs(aclshmemx_set_attr_uniqueid_args, rank, world_size, heap_bytes, &uid, &attr, 0);
+
+    int ret = aclshmemx_init_attr(ACLSHMEMX_INIT_WITH_UNIQUEID, &attr);
     if (ret != 0) {
         throw std::runtime_error("aclshmemx_init_attr failed: " + std::to_string(ret));
     }

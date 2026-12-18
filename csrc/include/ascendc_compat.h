@@ -13,7 +13,13 @@
 #define KERNEL_TASK_TYPE_DEFAULT(x)
 #endif
 #if defined(ASCEND_NPU) && defined(USE_ACLSHMEM_DEVICE_API)
+#if __has_include("aclshmem.h")
+#include "aclshmem.h"
+#elif __has_include("aclshmem/aclshmem.h")
+#include "aclshmem/aclshmem.h"
+#else
 #include "shmem.h"
+#endif
 #endif
 
 #elif defined(HOST_NATIVE_SIM) // 零依赖本地多线程仿真分支

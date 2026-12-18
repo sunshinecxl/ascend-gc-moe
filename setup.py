@@ -14,19 +14,75 @@ def build_extensions():
     from torch.utils.cpp_extension import CppExtension
 
     ascend_home = os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest")
+    home = str(Path.home())
     shmem_candidates = [
         os.environ.get("SHMEM_HOME", ""),
+        os.environ.get("SHMEM_HOME_PATH", ""),
         os.environ.get("ACLSHMEM_HOME_PATH", ""),
+        "/usr/local/Ascend/shmem/latest",
+        "/usr/local/Ascend/shmem",
+        f"{home}/Ascend/shmem/latest",
+        f"{home}/Ascend/shmem",
+        f"{home}/shmem/install",
+        f"{home}/shmem/output",
+        f"{home}/cann-shmem/install",
+        str(ROOT.parent / "shmem" / "install"),
+        str(ROOT.parent / "cann-shmem" / "install"),
         f"{ascend_home}/shmem",
         "/usr/local/Ascend/cann-shmem",
+        ascend_home,
     ]
-    shmem_home = next((p for p in shmem_candidates if p and Path(p).exists()), "/usr/local/Ascend/cann-shmem")
-    shmem_lib_name = (
-        "aclshmem"
-        if any((Path(shmem_home) / d / "libaclshmem.so").exists() for d in ("lib", "lib64"))
-        else "shmem"
-    )
+    existing_roots = [Path(p) for p in shmem_candidates if p and Path(p).exists()]
+
+    shmem_inc_dir = None
+    for base in existing_roots:
+        for sub in ("include", "shmem/include", "include/aclshmem"):
+            cand = base / sub
+            if (cand / "aclshmem.h").exists() or (cand / "shmem.h").exists():
+                shmem_inc_dir = cand
+                break
+        if shmem_inc_dir is not None:
+            break
+
+    shmem_lib_dir = None
+    shmem_lib_name = None
+    for base in existing_roots:
+        for sub in ("lib", "lib64", "shmem/lib", "shmem/lib64"):
+            cand = base / sub
+            if (cand / "libaclshmem.so").exists():
+                shmem_lib_dir = cand
+                shmem_lib_name = "aclshmem"
+                break
+            if (cand / "libshmem.so").exists():
+                shmem_lib_dir = cand
+                shmem_lib_name = "shmem"
+                break
+        if shmem_lib_dir is not None:
+            break
+
+    if shmem_inc_dir is None or shmem_lib_dir is None or shmem_lib_name is None:
+        raise RuntimeError(
+            "未找到 cann-shmem 头文件 (aclshmem.h/shmem.h) 或动态库 (libaclshmem.so/libshmem.so)！"
+            "请先执行 `source <你的shmem安装目录>/set_env.sh` 或 `export SHMEM_HOME=<你的shmem安装目录>`。\n"
+            "Could not locate cann-shmem headers or shared library; set SHMEM_HOME / SHMEM_HOME_PATH."
+        )
+
+    build_npu_dir = ROOT / "build_npu"
+    kernel_lib_dirs = [str(build_npu_dir)]
+    for sub in ("lib", "lib64"):
+        if (build_npu_dir / sub).exists():
+            kernel_lib_dirs.append(str(build_npu_dir / sub))
+    for kpattern in ("libgc_moe_kernels.a", "libgc_moe_kernels.so"):
+        for found in build_npu_dir.rglob(kpattern):
+            parent = str(found.parent)
+            if parent not in kernel_lib_dirs:
+                kernel_lib_dirs.append(parent)
+
     torch_npu_dir = Path(torch_npu.__file__).resolve().parent
+    libs = ["ascendcl", "runtime"]
+    if (Path(ascend_home) / "lib64" / "libascendc_runtime.so").exists():
+        libs.append("ascendc_runtime")
+    libs.extend([shmem_lib_name, "gc_moe_kernels", "torch_npu"])
 
     return [
         CppExtension(
@@ -42,18 +98,21 @@ def build_extensions():
                 str(ROOT / "csrc" / "kernels"),
                 str(ROOT / "csrc" / "runtime"),
                 f"{ascend_home}/include",
-                f"{shmem_home}/include",
+                str(shmem_inc_dir),
                 str(torch_npu_dir / "include"),
             ],
             library_dirs=[
                 f"{ascend_home}/lib64",
-                f"{shmem_home}/lib",
-                f"{shmem_home}/lib64",
+                str(shmem_lib_dir),
                 str(torch_npu_dir / "lib"),
-                str(ROOT / "build_npu"),
+                *kernel_lib_dirs,
             ],
-            libraries=["ascendcl", "runtime", shmem_lib_name, "gc_moe_kernels", "torch_npu"],
-            extra_compile_args=["-std=c++17", "-O3", "-DASCEND_NPU", "-DUSE_ACLSHMEM_DEVICE_API"],
+            libraries=libs,
+            extra_compile_args=["-std=c++17", "-O3", "-DASCEND_NPU"],
+            extra_link_args=[
+                f"-Wl,-rpath,{shmem_lib_dir}",
+                f"-Wl,-rpath,{ascend_home}/lib64",
+            ],
         )
     ]
 

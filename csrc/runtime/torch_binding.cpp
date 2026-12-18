@@ -76,6 +76,7 @@ std::shared_ptr<PyWorkspaceHolder> PyCreateWorkspace(
     }
 #endif
     TORCH_CHECK(total_aic > comm_groups, "comm_groups must be smaller than total_aic on current NPU");
+    TORCH_CHECK(ring_capacity > 0 && ring_capacity <= MAX_RING_BLOCKS, "ring_capacity out of bounds");
     uint32_t comp_groups = total_aic - comm_groups;
     auto layout = AscendSymmLayout::Compute(
         static_cast<uint32_t>(world_size), num_experts, capacity, topk,

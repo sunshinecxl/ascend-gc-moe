@@ -89,8 +89,19 @@ int main() {
               << ", comp_groups=" << comp_groups_npu << " (comp_aivs=" << (comp_groups_npu * 2u) << ")\n";
 
     aclrtStream comm_stream = nullptr, comp_stream = nullptr;
-    aclrtCreateStreamWithConfig(&comm_stream, 0, ACL_STREAM_FAST_LAUNCH | ACL_STREAM_FAST_SYNC);
-    aclrtCreateStreamWithConfig(&comp_stream, 0, ACL_STREAM_FAST_LAUNCH | ACL_STREAM_FAST_SYNC);
+    // 优先使用 FAST_LAUNCH | FAST_SYNC 流配置，若当前驱动不支持则回退默认 aclrtCreateStream
+    auto create_fast_stream = [](aclrtStream* s) -> aclError {
+        aclError err = aclrtCreateStreamWithConfig(s, 0, ACL_STREAM_FAST_LAUNCH | ACL_STREAM_FAST_SYNC);
+        if (err != ACL_SUCCESS) {
+            err = aclrtCreateStream(s);
+        }
+        return err;
+    };
+    if (create_fast_stream(&comm_stream) != ACL_SUCCESS ||
+        create_fast_stream(&comp_stream) != ACL_SUCCESS) {
+        std::cerr << "[Stage-0 Probe ERROR] Failed to create NPU streams\n";
+        return 1;
+    }
 
     auto check_acl = [](aclError err, const char* msg) -> bool {
         if (err != ACL_SUCCESS) {

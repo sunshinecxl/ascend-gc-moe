@@ -62,10 +62,16 @@ void AscendGreenContextPair::Init(int32_t device_id, uint32_t requested_comm_gro
     comp_aics = g_comp;
     comp_aivs = 2u * g_comp;
 
-    CheckAcl(aclrtCreateStreamWithConfig(&comm_stream, 0, ACL_STREAM_FAST_LAUNCH | ACL_STREAM_FAST_SYNC),
-             "Create comm_stream failed");
-    CheckAcl(aclrtCreateStreamWithConfig(&comp_stream, 0, ACL_STREAM_FAST_LAUNCH | ACL_STREAM_FAST_SYNC),
-             "Create comp_stream failed");
+    // 优先使用 FAST_LAUNCH | FAST_SYNC 降低内核下发延迟，不支持时自动回退标准 aclrtCreateStream
+    auto create_fast_stream = [](aclrtStream* s, const char* err_msg) {
+        aclError err = aclrtCreateStreamWithConfig(s, 0, ACL_STREAM_FAST_LAUNCH | ACL_STREAM_FAST_SYNC);
+        if (err != ACL_SUCCESS) {
+            err = aclrtCreateStream(s);
+        }
+        CheckAcl(err, err_msg);
+    };
+    create_fast_stream(&comm_stream, "Create comm_stream failed");
+    create_fast_stream(&comp_stream, "Create comp_stream failed");
 
     CheckAcl(aclrtSetStreamResLimit(comm_stream, ACL_RT_DEV_RES_CUBE_CORE, 0),
              "Set comm_stream CUBE limit failed");

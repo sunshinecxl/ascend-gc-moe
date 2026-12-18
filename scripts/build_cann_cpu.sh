@@ -20,7 +20,7 @@ BUILD_DIR="${ROOT}/build_cann_cpu"
 mkdir -p "${BUILD_DIR}"
 cd "${BUILD_DIR}"
 
-CMAKE_ARGS=(-DRUN_MODE=cpu)
+CMAKE_ARGS=(-DRUN_MODE=cpu "-DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE:-Release}")
 if [[ -n "${SOC_VERSION:-}" ]]; then
   CMAKE_ARGS+=(-DSOC_VERSION="${SOC_VERSION}")
 fi

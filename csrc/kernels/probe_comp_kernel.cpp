@@ -27,9 +27,18 @@ extern "C" __global__ __aicore__ void probe_comp_kernel(GM_ADDR ws_addr, uint32_
 
     if ASCEND_IS_AIC {
         GcStoreSignal(&ws->comp_start[gid], static_cast<int64_t>(AscendC::GetSystemCycle()));
+#if defined(ASCEND_NPU)
+        // NPU 上增加周期超时上限，防止双流退化为串行调度时探针无限自旋卡死
+        uint64_t wait_t0 = AscendC::GetSystemCycle();
+        while (GcLoadSignal(&ws->handshake) < 1 &&
+               (AscendC::GetSystemCycle() - wait_t0) < work_cycles * 8ULL) {
+            GcSpinPause();
+        }
+#else
         while (GcLoadSignal(&ws->handshake) < 1) {
             GcSpinPause();
         }
+#endif
         SpinBusyCycles(work_cycles);
         GcStoreSignal(&ws->comp_end[gid], static_cast<int64_t>(AscendC::GetSystemCycle()));
     }

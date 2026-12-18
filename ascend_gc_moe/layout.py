@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from typing import Optional
 
 
 CANDIDATE_BLOCK_M = (16, 32, 64, 96, 128)
 ASCEND_910C_AIC_PER_DIE = 24
+MAX_RING_BLOCKS = 4096
 
 
 def choose_heuristic_block_m(
@@ -32,15 +34,23 @@ def compute_ring_capacity(
     num_experts: int,
     capacity: int,
     topk: int,
-    block_m: int = 16,
+    block_m: Optional[int] = None,
     comp_groups: int = 20,
 ) -> int:
-    """计算最坏负载下不引入额外阻塞的有界 Token Ring 槽位上限。"""
+    """计算最坏负载下不引入额外阻塞的有界 Token Ring 槽位上限（按启发式 BlockM 取全范围上界）。"""
     local_experts = num_experts // num_ranks
-    max_assignments = capacity * num_ranks * min(topk, local_experts)
-    pool_blocks = (max_assignments + block_m - 1) // block_m + local_experts
-    # 至少保留 2 倍并行波次在途计算，避免 HBM 浪费同时防止通信过早阻塞
-    return max(pool_blocks, min(2048, max(32, comp_groups * 2)))
+    eff_topk = min(topk, local_experts)
+    if block_m is None:
+        worst_blocks = 0
+        for t in range(1, capacity + 1):
+            bm = choose_heuristic_block_m(t, num_ranks, num_experts, topk)
+            blocks_t = (t * num_ranks * eff_topk + bm - 1) // bm + local_experts
+            if blocks_t > worst_blocks:
+                worst_blocks = blocks_t
+    else:
+        worst_blocks = (capacity * num_ranks * eff_topk + block_m - 1) // block_m + local_experts
+    # 至少保留 4 倍并行波次在途计算以覆盖双流重放延迟，同时严格限制在 MAX_RING_BLOCKS 以内
+    return min(MAX_RING_BLOCKS, max(worst_blocks, max(64, comp_groups * 4)))
 
 
 @dataclass(frozen=True)
@@ -82,6 +92,6 @@ class AscendGCBufferLayout:
             self.num_experts,
             self.capacity,
             self.topk,
-            block_m=16,
+            block_m=None,
             comp_groups=self.comp_groups,
         )

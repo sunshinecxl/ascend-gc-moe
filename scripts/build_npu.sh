@@ -68,7 +68,7 @@ configure_and_build() {
   mkdir -p "${build_dir}"
   cd "${build_dir}"
 
-  local cmake_args=(-DRUN_MODE=npu "-DGC_MOE_KERNEL_LIB_TYPE=${lib_type}")
+  local cmake_args=(-DRUN_MODE=npu "-DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE:-Release}" "-DGC_MOE_KERNEL_LIB_TYPE=${lib_type}")
   if [[ -n "${SOC_VERSION:-}" ]]; then
     cmake_args+=(-DSOC_VERSION="${SOC_VERSION}")
   fi
@@ -78,13 +78,18 @@ configure_and_build() {
 
   cmake "${ROOT}" "${cmake_args[@]}"
   if ! cmake --build . -j"${BUILD_JOBS}"; then
-    echo "=== [WARN] Build (${lib_type}, -j${BUILD_JOBS}) failed; inspecting *_merge_obj build.make and retrying --verbose -j1 ===" >&2
+    echo "=== [WARN] Build (${lib_type}, -j${BUILD_JOBS}) failed; inspecting *_merge_obj build.make and retrying clean --verbose -j1 ===" >&2
     for mk in CMakeFiles/*_merge_obj.dir/build.make; do
       if [[ -f "${mk}" ]]; then
         echo "--- ${mk} (lines 50-95) ---" >&2
         sed -n '50,95p' "${mk}" >&2
       fi
     done
+    # 清理脏产物并重新 cmake，避免 merge_obj_text.sh 原地链接产物导致二次构建报 unknown file type
+    rm -rf "${build_dir}"
+    mkdir -p "${build_dir}"
+    cd "${build_dir}"
+    cmake "${ROOT}" "${cmake_args[@]}"
     ASCEND_SLOG_PRINT_TO_STDOUT=1 ASCEND_GLOBAL_LOG_LEVEL=3 ASCEND_GLOBAL_EVENT_ENABLE=0 \
       cmake --build . --verbose -j1
   fi
@@ -102,16 +107,27 @@ fi
 
 cd "${BUILD_DIR}"
 echo "=== [Step 1] Running Stage-0 Green Context Co-Residency Probe on Ascend 910C ==="
+PROBE_BIN=""
 if [[ -x "./probe_green_context_npu" ]]; then
-  ./probe_green_context_npu
+  PROBE_BIN="./probe_green_context_npu"
 elif [[ -x "./bin/probe_green_context_npu" ]]; then
-  ./bin/probe_green_context_npu
+  PROBE_BIN="./bin/probe_green_context_npu"
 else
   echo "[ERROR] probe_green_context_npu binary not found in ${BUILD_DIR}" >&2
   exit 1
 fi
 
+set +e
+"${PROBE_BIN}"
+PROBE_RC=$?
+set -e
+if [[ "${PROBE_RC}" -eq 0 ]]; then
+  echo "[Step 1 PASS] Mode A dual-stream co-residency verified!"
+else
+  echo "[WARN] Stage-0 probe exited with code ${PROBE_RC} (OverlapRatio <= 85%). Recommended fallback: export GC_MOE_ASCEND_MODE=B" >&2
+fi
+
 echo "=== [Step 2] Building ascend_gc_moe_ext torch_npu extension ==="
 cd "${ROOT}"
 export MAX_JOBS="${BUILD_JOBS}"
-ASCEND_NPU=1 pip install --no-build-isolation -e .
+ASCEND_NPU=1 python3 -m pip install --no-build-isolation --no-deps -e .

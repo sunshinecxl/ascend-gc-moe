@@ -1,6 +1,12 @@
 cmake_minimum_required(VERSION 3.18)
 project(ascend_gc_moe LANGUAGES CXX)
 
+# CANN 8.5.2 ascendc.cmake 在生成 <target>_merge_obj 规则时会传入 `--build-type ${CMAKE_BUILD_TYPE}`；
+# 若 CMAKE_BUILD_TYPE 为空会导致 merge_mix_obj.sh 参数缺失报 Error 1，默认强制设为 Release。
+if(NOT CMAKE_BUILD_TYPE OR "${CMAKE_BUILD_TYPE}" STREQUAL "")
+    set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type (Release or Debug)" FORCE)
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # NPU 算子静态库需带 -fPIC，确保能被链接进 torch_npu C++ 扩展共享库
@@ -496,6 +502,8 @@ elseif(RUN_MODE STREQUAL "npu")
     set(_probe_inc_dirs
         "${CMAKE_BINARY_DIR}/include/gc_moe_kernels"
         "${CMAKE_BINARY_DIR}/include"
+        "${CMAKE_BINARY_DIR}/auto_gen/gc_moe_kernels"
+        "${CMAKE_BINARY_DIR}/auto_gen"
         "${ASCEND_HOME_PATH}/include"
         "${ASCEND_HOME_PATH}/runtime/include"
     )

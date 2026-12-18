@@ -13,7 +13,15 @@ def build_extensions():
     import torch_npu  # noqa: F401
     from torch.utils.cpp_extension import CppExtension
 
-    ascend_home = os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest")
+    ascend_home_candidates = [
+        os.environ.get("ASCEND_HOME_PATH", ""),
+        os.environ.get("ASCEND_TOOLKIT_HOME", ""),
+        os.environ.get("ASCEND_CANN_PACKAGE_PATH", ""),
+        "/usr/local/Ascend/cann-8.5.2",
+        "/usr/local/Ascend/ascend-toolkit/latest",
+        "/usr/local/Ascend/cann",
+    ]
+    ascend_home = next((p for p in ascend_home_candidates if p and Path(p).exists()), "/usr/local/Ascend/ascend-toolkit/latest")
     home = str(Path.home())
     shmem_candidates = [
         os.environ.get("SHMEM_HOME", ""),
@@ -107,17 +115,21 @@ def build_extensions():
         libs.append("ascendc_runtime")
     libs.extend([shmem_lib_name, "gc_moe_kernels", "torch_npu"])
 
+    # 优先引入 CANN 8.5.2 原生头文件目录，避免被 torch_npu 内嵌旧版 third_party/acl/inc 覆盖
     extra_inc_dirs = [
         str(ROOT / "csrc" / "include"),
         str(ROOT / "csrc" / "kernels"),
         str(ROOT / "csrc" / "runtime"),
         str(shmem_inc_dir),
-        str(torch_npu_dir / "include"),
         *generated_inc_dirs,
     ]
     for cand in ascend_inc_candidates:
         if cand.exists():
             extra_inc_dirs.append(str(cand))
+    extra_inc_dirs.append(str(torch_npu_dir / "include"))
+    torch_npu_acl_inc = torch_npu_dir / "include" / "third_party" / "acl" / "inc"
+    if torch_npu_acl_inc.exists():
+        extra_inc_dirs.append(str(torch_npu_acl_inc))
 
     extra_lib_dirs = [
         str(shmem_lib_dir),
@@ -167,5 +179,5 @@ setup(
     packages=find_packages(include=["ascend_gc_moe", "ascend_gc_moe.*"]),
     ext_modules=build_extensions(),
     cmdclass=get_cmdclass(),
-    python_requires=">=3.10",
+    python_requires=">=3.8",
 )

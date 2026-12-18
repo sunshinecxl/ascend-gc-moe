@@ -15,6 +15,15 @@ __aicore__ inline void GcSpinPause() {
 #endif
 }
 
+// 编译器内存屏障：阻止 bisheng -O2 将 GM 轮询标志缓存进标量寄存器或跨 DCCI 重排读写
+__aicore__ inline void GcCompilerFence() {
+#if defined(HOST_NATIVE_SIM)
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+#else
+    asm volatile("" ::: "memory");
+#endif
+}
+
 // 单缓存行刷回与失效（写后必须 Clean，保证 MTE / 其他核 / 远端 Die 可见）
 __aicore__ inline void GcDcciClean(__gm__ CachelineSignal* sig) {
 #if defined(HOST_NATIVE_SIM)
@@ -64,6 +73,7 @@ __aicore__ inline AscendGCMoeTiling LoadTilingFromGm(GM_ADDR tiling_gm) {
     for (uint32_t off = 0; off < static_cast<uint32_t>(sizeof(AscendGCMoeTiling)); off += 64u) {
         GcDcciInvalid(reinterpret_cast<const __gm__ CachelineSignal*>(tiling_gm + off));
     }
+    GcCompilerFence();
 #else
     std::atomic_thread_fence(std::memory_order_seq_cst);
 #endif
@@ -112,8 +122,12 @@ __aicore__ inline void GcStoreSignal(__gm__ CachelineSignal* sig, int64_t v) {
 #if defined(HOST_NATIVE_SIM)
     __atomic_store_n(&sig->val, v, __ATOMIC_RELEASE);
 #else
-    sig->val = v;
+    AscendC::PipeBarrier<PIPE_ALL>();
+    GcCompilerFence();
+    *reinterpret_cast<volatile __gm__ int64_t*>(&sig->val) = v;
+    GcCompilerFence();
     GcDcciClean(sig);
+    GcCompilerFence();
 #endif
 }
 
@@ -121,32 +135,64 @@ __aicore__ inline int64_t GcLoadSignal(const __gm__ CachelineSignal* sig) {
 #if defined(HOST_NATIVE_SIM)
     return __atomic_load_n(&sig->val, __ATOMIC_ACQUIRE);
 #else
+    GcCompilerFence();
     GcDcciInvalid(sig);
-    return sig->val;
+    GcCompilerFence();
+    int64_t v = *reinterpret_cast<const volatile __gm__ int64_t*>(&sig->val);
+    GcCompilerFence();
+    return v;
+#endif
+}
+
+// 有界信号等待原语：在 NPU 上同时受 timeout_cycles（GetSystemCycle）与 kMaxSpins 双重保护，杜绝硬件死锁
+__aicore__ inline bool GcWaitSignalAtLeast(
+    const __gm__ CachelineSignal* sig,
+    int64_t target_val,
+    uint64_t timeout_cycles = 0) {
+#if defined(ASCEND_NPU)
+    constexpr uint64_t kMaxSpins = 200000000ULL;
+    uint64_t start_cycle = AscendC::GetSystemCycle();
+    uint64_t spins = 0;
+    while (GcLoadSignal(sig) < target_val) {
+        if ((timeout_cycles > 0 && (AscendC::GetSystemCycle() - start_cycle) > timeout_cycles) ||
+            (++spins > kMaxSpins)) {
+            return false;
+        }
+        GcSpinPause();
+    }
+    return true;
+#else
+    (void)timeout_cycles;
+    while (GcLoadSignal(sig) < target_val) {
+        GcSpinPause();
+    }
+    return true;
 #endif
 }
 
 // 分区内部局部软栅栏：基于 64B 独立槽位实现 [0, num_cores - 1] 同步，
 // 避免调用全局硬件 SyncAll<true>() 导致双流并行时争用 FFTS 寄存器。
-__aicore__ inline void PartitionSoftBarrier(
+__aicore__ inline bool PartitionSoftBarrier(
     __gm__ CachelineSignal* bar_slots,
     uint32_t core_id,
     uint32_t num_cores,
     int64_t phase) {
     if (num_cores <= 1) {
-        return;
+        return true;
     }
     AscendC::PipeBarrier<PIPE_ALL>();
     GcStoreSignal(&bar_slots[core_id], phase);
 
+    bool ok = true;
     for (uint32_t peer = 0; peer < num_cores; ++peer) {
         if (peer == core_id) {
             continue;
         }
-        while (GcLoadSignal(&bar_slots[peer]) < phase) {
-            GcSpinPause();
+        if (!GcWaitSignalAtLeast(&bar_slots[peer], phase, 500000000ULL)) {
+            ok = false;
         }
     }
+    return ok;
 }
 
 // 两阶段持久化 Tag-1 跨 Die 软栅栏（对标 NVLink/HCCS 跨卡同步，带时钟周期超时保护）：
@@ -163,10 +209,9 @@ __aicore__ inline bool Tag1CrossDieBarrier(
     __gm__ AscendSymmHeader* hdr = GetLocalHeader(local_symm_base);
 
     // Ensure all local/remote route metadata writes from all comm AIVs are visible before publishing Tag-1.
-    PartitionSoftBarrier(hdr->dispatch_soft_bar, comm_id, num_comm_aivs, epoch * 2 - 1);
+    bool ok = PartitionSoftBarrier(hdr->dispatch_soft_bar, comm_id, num_comm_aivs, epoch * 2 - 1);
 
-    bool ok = true;
-    if (comm_id == 0) {
+    if (ok && comm_id == 0) {
         for (uint32_t pe = 0; pe < num_ranks; ++pe) {
             __gm__ AscendSymmHeader* peer_hdr = GetPeerHeader(hdr, pe);
 #if defined(ASCEND_NPU) && defined(USE_ACLSHMEM_DEVICE_API)
@@ -181,20 +226,17 @@ __aicore__ inline bool Tag1CrossDieBarrier(
 #if defined(ASCEND_NPU) && defined(USE_ACLSHMEM_DEVICE_API)
         aclshmem_quiet();
 #endif
-        uint64_t start_cycle = AscendC::GetSystemCycle();
         for (uint32_t pe = 0; pe < num_ranks; ++pe) {
-            while (GcLoadSignal(&hdr->tag1_arrived[pe]) < epoch) {
-                if (timeout_cycles > 0 && (AscendC::GetSystemCycle() - start_cycle) > timeout_cycles) {
-                    ok = false;
-                    break;
-                }
-                GcSpinPause();
+            if (!GcWaitSignalAtLeast(&hdr->tag1_arrived[pe], epoch, timeout_cycles)) {
+                ok = false;
+                break;
             }
-            if (!ok) break;
         }
     }
 
-    PartitionSoftBarrier(hdr->dispatch_soft_bar, comm_id, num_comm_aivs, epoch * 2);
+    if (!PartitionSoftBarrier(hdr->dispatch_soft_bar, comm_id, num_comm_aivs, epoch * 2)) {
+        ok = false;
+    }
     return ok;
 }
 

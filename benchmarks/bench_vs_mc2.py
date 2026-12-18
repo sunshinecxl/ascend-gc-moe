@@ -1,5 +1,6 @@
 """单台昇腾 910C 16-Die（EP16）Decode 阶段多 batch 端到端时延分级 Sweep 基准脚本。"""
 
+import os
 import signal
 import statistics
 import sys
@@ -20,8 +21,9 @@ def benchmark_gc_moe(T_list=(1, 2, 4, 8, 16, 32, 64, 128, 256)):
     dist.init_process_group(backend="hccl")
     rank = dist.get_rank()
     world_size = dist.get_world_size()
-    torch.npu.set_device(rank)
-    device = torch.device(f"npu:{rank}")
+    local_rank = int(os.environ.get("LOCAL_RANK", str(rank)))
+    torch.npu.set_device(local_rank)
+    device = torch.device(f"npu:{local_rank}")
 
     E = 256
     e_local = E // world_size

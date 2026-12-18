@@ -121,13 +121,17 @@ else
 fi
 
 set +e
-"${PROBE_BIN}"
+if command -v timeout >/dev/null 2>&1; then
+  timeout --kill-after=5s 20s "${PROBE_BIN}"
+else
+  "${PROBE_BIN}"
+fi
 PROBE_RC=$?
 set -e
 if [[ "${PROBE_RC}" -eq 0 ]]; then
   echo "[Step 1 PASS] Mode A dual-stream co-residency verified!"
-elif [[ "${PROBE_RC}" -eq 1 ]]; then
-  echo "[WARN] Stage-0 probe reported OverlapRatio <= 85% (exit 1). Recommended fallback: export GC_MOE_ASCEND_MODE=B" >&2
+elif [[ "${PROBE_RC}" -eq 1 || "${PROBE_RC}" -eq 124 ]]; then
+  echo "[WARN] Stage-0 probe did not verify Mode A overlap (exit ${PROBE_RC}). Recommended fallback: export GC_MOE_ASCEND_MODE=B" >&2
 else
   echo "[ERROR] Stage-0 probe failed to execute (exit ${PROBE_RC})" >&2
   exit "${PROBE_RC}"

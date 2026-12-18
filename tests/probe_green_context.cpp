@@ -26,6 +26,7 @@ extern "C" __global__ __aicore__ void probe_comp_kernel(GM_ADDR ws_addr, uint32_
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <thread>
@@ -66,6 +67,8 @@ static double EvaluateOverlap(const ProbeWorkspace* ws, uint32_t comm_aivs, uint
 #endif
 
 int main() {
+    std::cout << std::unitbuf;
+    std::cerr << std::unitbuf;
     constexpr uint32_t comm_aivs = 8;
     constexpr uint32_t comp_groups = 20;
 
@@ -74,6 +77,7 @@ int main() {
     struct NpuProbeGuard {
         bool acl_inited = false;
         bool device_set = false;
+        int32_t dev_id = 0;
         aclrtStream comm_stream = nullptr;
         aclrtStream comp_stream = nullptr;
         void* dev_ws = nullptr;
@@ -98,7 +102,7 @@ int main() {
                 comp_stream = nullptr;
             }
             if (device_set) {
-                aclrtResetDevice(0);
+                aclrtResetDevice(dev_id);
                 device_set = false;
             }
             if (acl_inited) {
@@ -108,31 +112,37 @@ int main() {
         }
     } guard;
 
+    if (const char* dev_env = std::getenv("GC_MOE_PROBE_DEVICE")) {
+        int parsed = std::atoi(dev_env);
+        if (parsed >= 0) guard.dev_id = parsed;
+    }
+
     if (aclInit(nullptr) != ACL_SUCCESS) {
         std::cerr << "[Stage-0 Probe ERROR] aclInit failed\n";
         return 1;
     }
     guard.acl_inited = true;
-    if (aclrtSetDevice(0) != ACL_SUCCESS) {
-        std::cerr << "[Stage-0 Probe ERROR] aclrtSetDevice(0) failed\n";
+    if (aclrtSetDevice(guard.dev_id) != ACL_SUCCESS) {
+        std::cerr << "[Stage-0 Probe ERROR] aclrtSetDevice(" << guard.dev_id << ") failed\n";
         return 1;
     }
     guard.device_set = true;
 
     // 动态读取当前 910C 芯片逻辑 Die 上的 AIC / AIV 物理核数（如 Ascend910_9362 为 20 AIC / 40 AIV）
     uint32_t total_aic = 0, total_aiv = 0;
-    aclrtGetDeviceResLimit(0, ACL_RT_DEV_RES_CUBE_CORE, &total_aic);
-    aclrtGetDeviceResLimit(0, ACL_RT_DEV_RES_VECTOR_CORE, &total_aiv);
+    aclrtGetDeviceResLimit(guard.dev_id, ACL_RT_DEV_RES_CUBE_CORE, &total_aic);
+    aclrtGetDeviceResLimit(guard.dev_id, ACL_RT_DEV_RES_VECTOR_CORE, &total_aiv);
     if (total_aic == 0) total_aic = 20;
     if (total_aiv == 0) total_aiv = total_aic * 2u;
 
     uint32_t g_comm = std::min<uint32_t>(4u, std::max<uint32_t>(1u, total_aic / 5u));
     uint32_t comm_aivs_npu = g_comm * 2u;
     uint32_t comp_groups_npu = total_aic - g_comm;
-    std::cout << "[Stage-0 Probe] Detected NPU Die cores: total_aic=" << total_aic
+    std::cout << "[Stage-0 Probe] Device " << guard.dev_id
+              << " cores: total_aic=" << total_aic
               << ", total_aiv=" << total_aiv
-              << " | Partition: comm_aivs=" << comm_aivs_npu
-              << ", comp_groups=" << comp_groups_npu << " (comp_aivs=" << (comp_groups_npu * 2u) << ")\n";
+              << " | Partition: comm=(" << g_comm << " AIC, " << comm_aivs_npu << " AIV)"
+              << ", comp=(" << comp_groups_npu << " AIC, " << (comp_groups_npu * 2u) << " AIV)\n";
 
     // 优先使用 FAST_LAUNCH | FAST_SYNC 流配置，若当前驱动不支持则回退默认 aclrtCreateStream
     auto create_fast_stream = [](aclrtStream* s) -> aclError {
@@ -155,18 +165,21 @@ int main() {
         }
         return true;
     };
-    if (!check_acl(aclrtSetStreamResLimit(guard.comm_stream, ACL_RT_DEV_RES_CUBE_CORE, 0), "Set comm CUBE limit") ||
+    // 严格按 1 AIC : 2 AIV 偶核组切分（为通信流保留独立 g_comm 个完整核组，防止 CUBE_CORE=0 引发调度异常）
+    if (!check_acl(aclrtSetStreamResLimit(guard.comm_stream, ACL_RT_DEV_RES_CUBE_CORE, g_comm), "Set comm CUBE limit") ||
         !check_acl(aclrtSetStreamResLimit(guard.comm_stream, ACL_RT_DEV_RES_VECTOR_CORE, comm_aivs_npu), "Set comm AIV limit") ||
         !check_acl(aclrtSetStreamResLimit(guard.comp_stream, ACL_RT_DEV_RES_CUBE_CORE, comp_groups_npu), "Set comp CUBE limit") ||
         !check_acl(aclrtSetStreamResLimit(guard.comp_stream, ACL_RT_DEV_RES_VECTOR_CORE, comp_groups_npu * 2u), "Set comp AIV limit")) {
         return 1;
     }
 
-    uint32_t rb_comm_aiv = 0, rb_comp_aic = 0, rb_comp_aiv = 0;
+    uint32_t rb_comm_aic = 0, rb_comm_aiv = 0, rb_comp_aic = 0, rb_comp_aiv = 0;
+    aclrtGetStreamResLimit(guard.comm_stream, ACL_RT_DEV_RES_CUBE_CORE, &rb_comm_aic);
     aclrtGetStreamResLimit(guard.comm_stream, ACL_RT_DEV_RES_VECTOR_CORE, &rb_comm_aiv);
     aclrtGetStreamResLimit(guard.comp_stream, ACL_RT_DEV_RES_CUBE_CORE, &rb_comp_aic);
     aclrtGetStreamResLimit(guard.comp_stream, ACL_RT_DEV_RES_VECTOR_CORE, &rb_comp_aiv);
-    std::cout << "[Stage-0 Probe] Readback stream res limits: comm_aiv=" << rb_comm_aiv
+    std::cout << "[Stage-0 Probe] Readback stream res limits: comm_aic=" << rb_comm_aic
+              << ", comm_aiv=" << rb_comm_aiv
               << ", comp_aic=" << rb_comp_aic << ", comp_aiv=" << rb_comp_aiv << "\n";
 
     if (!check_acl(aclrtMalloc(&guard.dev_ws, sizeof(ProbeWorkspace), ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc ProbeWorkspace")) {
@@ -175,7 +188,7 @@ int main() {
     aclrtMemset(guard.dev_ws, sizeof(ProbeWorkspace), 0, sizeof(ProbeWorkspace));
     aclrtSynchronizeDevice();
 
-    auto launch_pair = [&](uint64_t cyc) {
+    auto launch_comm = [&](uint64_t cyc) {
         if (aclrtUseStreamResInCurrentThread(guard.comm_stream) == ACL_SUCCESS) {
             ACLRT_LAUNCH_KERNEL(probe_comm_kernel)(
                 comm_aivs_npu, guard.comm_stream, static_cast<uint8_t*>(guard.dev_ws), comm_aivs_npu, cyc);
@@ -184,6 +197,8 @@ int main() {
             ACLRT_LAUNCH_KERNEL(probe_comm_kernel)(
                 comm_aivs_npu, guard.comm_stream, static_cast<uint8_t*>(guard.dev_ws), comm_aivs_npu, cyc);
         }
+    };
+    auto launch_comp = [&](uint64_t cyc) {
         if (aclrtUseStreamResInCurrentThread(guard.comp_stream) == ACL_SUCCESS) {
             ACLRT_LAUNCH_KERNEL(probe_comp_kernel)(
                 comp_groups_npu, guard.comp_stream, static_cast<uint8_t*>(guard.dev_ws), comp_groups_npu, cyc);
@@ -194,18 +209,29 @@ int main() {
         }
     };
 
-    // 先做一轮极短预热消除冷态算子注册/加载抖动，再清零执行长周期计时探针
-    launch_pair(1000ULL);
-    aclrtSynchronizeStream(guard.comm_stream);
-    aclrtSynchronizeStream(guard.comp_stream);
+    // 单流顺序预热与健康检查：确认两个算子在独立受限流上可快速启动并正常退出
+    launch_comm(1000ULL);
+    if (!check_acl(aclrtSynchronizeStream(guard.comm_stream), "Single-stream comm sanity sync")) {
+        return 1;
+    }
+    launch_comp(1000ULL);
+    if (!check_acl(aclrtSynchronizeStream(guard.comp_stream), "Single-stream comp sanity sync")) {
+        return 1;
+    }
+    std::cout << "[Stage-0 Probe] Single-stream comm & comp sanity checks passed.\n";
+
     aclrtMemset(guard.dev_ws, sizeof(ProbeWorkspace), 0, sizeof(ProbeWorkspace));
     aclrtSynchronizeDevice();
 
-    uint64_t cycles = 10000000ULL;
-    launch_pair(cycles);
+    // 约 50 ms（按 50 MHz 系统周期估算）：严格先排入 comm_stream 再排入 comp_stream 测试真实并发共驻度
+    uint64_t cycles = 2500000ULL;
+    launch_comm(cycles);
+    launch_comp(cycles);
 
-    aclrtSynchronizeStream(guard.comm_stream);
-    aclrtSynchronizeStream(guard.comp_stream);
+    if (!check_acl(aclrtSynchronizeStream(guard.comm_stream), "Dual-stream comm sync") ||
+        !check_acl(aclrtSynchronizeStream(guard.comp_stream), "Dual-stream comp sync")) {
+        return 1;
+    }
 
     ProbeWorkspace host_ws{};
     aclrtMemcpy(&host_ws, sizeof(ProbeWorkspace), guard.dev_ws, sizeof(ProbeWorkspace), ACL_MEMCPY_DEVICE_TO_HOST);

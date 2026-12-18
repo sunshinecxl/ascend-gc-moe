@@ -160,8 +160,8 @@ public:
             uint32_t ring_gen = logical_idx / ring_cap;
 
             if (ring_gen > 0) {
-                while (GcLoadSignal(&hdr->l1_empty_count[ring_slot]) < static_cast<int64_t>(ring_gen)) {
-                    GcSpinPause();
+                if (!GcWaitSignalAtLeast(&hdr->l1_empty_count[ring_slot], static_cast<int64_t>(ring_gen), tiling_.timeout_cycles)) {
+                    return;
                 }
             }
 

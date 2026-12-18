@@ -75,7 +75,8 @@ void AscendGreenContextPair::Init(int32_t dev_id, uint32_t requested_comm_groups
         create_fast_stream(&comm_stream, "Create comm_stream failed");
         create_fast_stream(&comp_stream, "Create comp_stream failed");
 
-        CheckAcl(aclrtSetStreamResLimit(comm_stream, ACL_RT_DEV_RES_CUBE_CORE, 0),
+        // 按 1 AIC : 2 AIV 偶核组切分，保留独立 g_comm 核组配额，避免 CUBE_CORE=0 引发调度饥饿
+        CheckAcl(aclrtSetStreamResLimit(comm_stream, ACL_RT_DEV_RES_CUBE_CORE, g_comm),
                  "Set comm_stream CUBE limit failed");
         CheckAcl(aclrtSetStreamResLimit(comm_stream, ACL_RT_DEV_RES_VECTOR_CORE, comm_aivs),
                  "Set comm_stream VECTOR limit failed");

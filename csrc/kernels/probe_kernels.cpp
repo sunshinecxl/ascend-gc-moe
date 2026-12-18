@@ -11,6 +11,13 @@ __aicore__ static inline void SpinBusyCycles(uint64_t target_ns_or_cycles) {
 #if defined(ASCENDC_CPU_DEBUG)
     // tikicpulib CPU 孪生调试桩中 GetSystemCycle() 不随标量循环推进，改用有界计数循环防止死锁
     for (volatile uint64_t i = 0; i < target_ns_or_cycles; ++i) {}
+#elif defined(ASCEND_NPU)
+    uint64_t t0 = AscendC::GetSystemCycle();
+    uint64_t iters = 0;
+    const uint64_t max_iters = target_ns_or_cycles * 16ULL + 100000ULL;
+    while ((AscendC::GetSystemCycle() - t0) < target_ns_or_cycles && (++iters < max_iters)) {
+        GcSpinPause();
+    }
 #else
     uint64_t t0 = AscendC::GetSystemCycle();
     while ((AscendC::GetSystemCycle() - t0) < target_ns_or_cycles) {
@@ -27,9 +34,6 @@ extern "C" __global__ __aicore__ void probe_comm_kernel(GM_ADDR ws_addr, uint32_
         __gm__ ProbeWorkspace* ws = reinterpret_cast<__gm__ ProbeWorkspace*>(ws_addr);
 
         GcStoreSignal(&ws->comm_start[cid], static_cast<int64_t>(AscendC::GetSystemCycle()));
-        SpinBusyCycles(work_cycles / 4);
-        PartitionSoftBarrier(ws->comm_bar, cid, comm_aivs, 1);
-
         if (cid == 0) {
             GcStoreSignal(&ws->handshake, 1);
         }

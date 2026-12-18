@@ -136,9 +136,22 @@ public:
         // =========================================================================
         // Phase B：路由专家阶段（循环消费 Token Ring 中就绪的逻辑块）
         // =========================================================================
-        // 等待 Role 1 发布本轮 epoch 的 total_logical_blocks 总块数
-        while ((GcLoadSignal(&hdr->total_logical_blocks) >> 32) < epoch) {
-            GcSpinPause();
+        // 等待 Role 1 发布本轮 epoch 的 total_logical_blocks 总块数（NPU 下受 timeout_cycles + 自旋上限保护）
+        {
+            uint64_t wait_t0 = AscendC::GetSystemCycle();
+            uint64_t wait_spins = 0;
+            while ((GcLoadSignal(&hdr->total_logical_blocks) >> 32) < epoch) {
+#if defined(ASCEND_NPU)
+                if ((tiling_.timeout_cycles > 0 && (AscendC::GetSystemCycle() - wait_t0) > tiling_.timeout_cycles) ||
+                    (++wait_spins > 200000000ULL)) {
+                    return;
+                }
+#else
+                (void)wait_t0;
+                (void)wait_spins;
+#endif
+                GcSpinPause();
+            }
         }
         const uint32_t n_blocks = static_cast<uint32_t>(GcLoadSignal(&hdr->total_logical_blocks) & 0xFFFFFFFFLL);
 
@@ -155,8 +168,8 @@ public:
             uint32_t ring_gen = logical_idx / ring_cap;
 
             // 与 Role 1 的块级生产者-消费者握手：等待当前 ring_slot 数据就绪
-            while (GcLoadSignal(&hdr->l1_full_count[ring_slot]) < static_cast<int64_t>(ring_gen + 1u)) {
-                GcSpinPause();
+            if (!GcWaitSignalAtLeast(&hdr->l1_full_count[ring_slot], static_cast<int64_t>(ring_gen + 1u), tiling_.timeout_cycles)) {
+                return;
             }
             GcFlushScalarCache(symm_base_);
 

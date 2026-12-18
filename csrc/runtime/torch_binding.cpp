@@ -244,12 +244,12 @@ void PyLaunchW8A8GcMoe(
     auto& pair = GetThreadLocalGreenPair(dev_id, holder->comm_groups);
     TORCH_CHECK(pair.comp_aics <= holder->comp_groups,
                 "Active comp_aics exceeds workspace comp_groups");
-    uint32_t finalize_aivs = std::min<uint32_t>(36u, pair.total_aiv);
+    uint32_t finalize_aivs = std::min<uint32_t>(32u, pair.comp_aivs);
     holder->layout.FillTiling(
         args.tiling, holder->ws.num_ranks, holder->ws.my_pe, holder->num_experts,
         T, holder->capacity, holder->topk, holder->hidden, holder->intermediate,
         bm, holder->ring_capacity, holder->num_shared_experts,
-        pair.comm_aivs, pair.comp_aics, finalize_aivs, 5000000000ULL);
+        pair.comm_aivs, pair.comp_aics, finalize_aivs, 500000000ULL);
 
     pair.Execute(args, stream, use_aclgraph);
 #else

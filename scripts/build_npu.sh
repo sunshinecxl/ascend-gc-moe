@@ -30,9 +30,7 @@ else
   done
 fi
 
-# 开启 CANN 报错日志即时终端输出（仅 ERROR 级别 3），确保底层打包工具失败原因直接可见
-export ASCEND_SLOG_PRINT_TO_STDOUT="${ASCEND_SLOG_PRINT_TO_STDOUT:-1}"
-export ASCEND_GLOBAL_LOG_LEVEL="${ASCEND_GLOBAL_LOG_LEVEL:-3}"
+# 不在脚本顶层全局打开 ASCEND_SLOG_PRINT_TO_STDOUT，避免污染 cmake configure 阶段的 Python acl 探测输出
 
 # 自动探测并加载 cann-shmem 的 set_env.sh（官方默认导出 SHMEM_HOME_PATH）
 for shmem_env in \
@@ -87,7 +85,8 @@ configure_and_build() {
         sed -n '50,95p' "${mk}" >&2
       fi
     done
-    cmake --build . --verbose -j1
+    ASCEND_SLOG_PRINT_TO_STDOUT=1 ASCEND_GLOBAL_LOG_LEVEL=3 ASCEND_GLOBAL_EVENT_ENABLE=0 \
+      cmake --build . --verbose -j1
   fi
 }
 

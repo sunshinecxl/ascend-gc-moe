@@ -116,7 +116,7 @@ function(ascend_gc_resolve_cann_paths)
     endif()
     set(TIKICPULIB_INCLUDE_DIR "${_tikicpu_inc}" PARENT_SCOPE)
 
-    # 解析 SOC_VERSION（优先外部传入，其次 acl.get_soc_name() 探测，CPU 模式下若不存在则回落至 Ascend910B1）
+    # 解析 SOC_VERSION（优先外部传入，其次 acl.get_soc_name() 探测；探测时显式屏蔽 slog stdout 防止污染版本号）
     set(_soc "")
     if(DEFINED SOC_VERSION AND NOT "${SOC_VERSION}" STREQUAL "")
         set(_soc "${SOC_VERSION}")
@@ -124,16 +124,17 @@ function(ascend_gc_resolve_cann_paths)
         set(_soc "$ENV{SOC_VERSION}")
     else()
         execute_process(
-            COMMAND python3 -c "import acl; acl.init(); s = acl.get_soc_name(); acl.finalize(); print(s)"
+            COMMAND ${CMAKE_COMMAND} -E env ASCEND_SLOG_PRINT_TO_STDOUT=0 ASCEND_GLOBAL_EVENT_ENABLE=0
+                    python3 -c "import acl; acl.init(); s = acl.get_soc_name(); acl.finalize(); print('__GC_SOC__=' + str(s))"
             OUTPUT_VARIABLE _py_soc
             ERROR_QUIET
             OUTPUT_STRIP_TRAILING_WHITESPACE
         )
-        string(STRIP "${_py_soc}" _py_soc)
-        if(NOT "${_py_soc}" STREQUAL "")
-            set(_soc "${_py_soc}")
+        if(_py_soc MATCHES "__GC_SOC__=([A-Za-z0-9_\\-]+)")
+            set(_soc "${CMAKE_MATCH_1}")
         endif()
     endif()
+    string(STRIP "${_soc}" _soc)
 
     if("${_soc}" STREQUAL "")
         set(_has_910_93 FALSE)
@@ -158,12 +159,12 @@ function(ascend_gc_resolve_cann_paths)
 
         if(RUN_MODE STREQUAL "cpu")
             if(_has_910_93)
-                set(_soc "Ascend910_93")
+                set(_soc "Ascend910_9362")
             else()
                 set(_soc "Ascend910B1")
             endif()
         else()
-            set(_soc "Ascend910_93")
+            set(_soc "Ascend910_9362")
         endif()
     elseif(RUN_MODE STREQUAL "cpu")
         set(_soc_lib_ok FALSE)

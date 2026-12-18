@@ -61,8 +61,8 @@ static double EvaluateOverlap(const ProbeWorkspace* ws, uint32_t comm_aivs, uint
 #if defined(ASCEND_NPU)
 #include "acl/acl.h"
 #include "acl/acl_rt.h"
-extern "C" void aclrtlaunch_probe_comm_kernel(uint32_t blockDim, void* stream, GM_ADDR ws, uint32_t comm_aivs, uint64_t work_cycles);
-extern "C" void aclrtlaunch_probe_comp_kernel(uint32_t blockDim, void* stream, GM_ADDR ws, uint32_t comp_groups, uint64_t work_cycles);
+#include "aclrtlaunch_probe_comm_kernel.h"
+#include "aclrtlaunch_probe_comp_kernel.h"
 #endif
 
 int main() {
@@ -86,8 +86,8 @@ int main() {
     aclrtMemset(dev_ws, sizeof(ProbeWorkspace), 0, sizeof(ProbeWorkspace));
 
     uint64_t cycles = 400000;
-    aclrtlaunch_probe_comm_kernel(comm_aivs, comm_stream, static_cast<GM_ADDR>(dev_ws), comm_aivs, cycles);
-    aclrtlaunch_probe_comp_kernel(comp_groups, comp_stream, static_cast<GM_ADDR>(dev_ws), comp_groups, cycles);
+    ACLRT_LAUNCH_KERNEL(probe_comm_kernel)(comm_aivs, comm_stream, static_cast<uint8_t*>(dev_ws), comm_aivs, cycles);
+    ACLRT_LAUNCH_KERNEL(probe_comp_kernel)(comp_groups, comp_stream, static_cast<uint8_t*>(dev_ws), comp_groups, cycles);
 
     aclrtSynchronizeStream(comm_stream);
     aclrtSynchronizeStream(comp_stream);

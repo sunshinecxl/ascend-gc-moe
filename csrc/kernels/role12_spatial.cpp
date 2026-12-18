@@ -25,13 +25,14 @@ extern "C" __global__ __aicore__ void role12_spatial_kernel(
     const uint32_t g_comm = tiling.comm_aivs / 2u;
 
     if (group_id < g_comm) {
-        if (ASCEND_IS_AIC) {
+        if ASCEND_IS_AIC {
             return; // 通信核组中闲置的 Cube 核立即退出
+        } else {
+            uint32_t comm_aiv_id = group_id * 2u + ascend_gc_moe::GetMixSubAivId();
+            ascend_gc_moe::Role1DispatchDevice role1;
+            role1.Init(symm_base, tiling, comm_aiv_id, tiling.comm_aivs);
+            role1.Process();
         }
-        uint32_t comm_aiv_id = group_id * 2u + ascend_gc_moe::GetMixSubAivId();
-        ascend_gc_moe::Role1DispatchDevice role1;
-        role1.Init(symm_base, tiling, comm_aiv_id, tiling.comm_aivs);
-        role1.Process();
     } else if (group_id < g_comm + tiling.comp_groups) {
         uint32_t comp_group_id = group_id - g_comm;
         ascend_gc_moe::Role2ComputeDevice role2;

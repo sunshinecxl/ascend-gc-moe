@@ -78,6 +78,12 @@ def build_extensions():
             if parent not in kernel_lib_dirs:
                 kernel_lib_dirs.append(parent)
 
+    generated_inc_dirs = []
+    for hdr in build_npu_dir.rglob("aclrtlaunch_*.h"):
+        parent = str(hdr.parent)
+        if parent not in generated_inc_dirs:
+            generated_inc_dirs.append(parent)
+
     torch_npu_dir = Path(torch_npu.__file__).resolve().parent
     libs = ["ascendcl", "runtime"]
     if (Path(ascend_home) / "lib64" / "libascendc_runtime.so").exists():
@@ -100,6 +106,7 @@ def build_extensions():
                 f"{ascend_home}/include",
                 str(shmem_inc_dir),
                 str(torch_npu_dir / "include"),
+                *generated_inc_dirs,
             ],
             library_dirs=[
                 f"{ascend_home}/lib64",

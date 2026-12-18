@@ -18,11 +18,14 @@ public:
         num_comm_aivs_ = num_comm_aivs;
 
         // UB 预算检查：32KB x_staging + 16KB 路由计数/前缀和 = 48KB（远小于单核 192KB UB 上限）
-        pipe_.InitBuffer(ub_x_buf_, 32 * 1024);
-        pipe_.InitBuffer(ub_scratch_buf_, 16 * 1024);
+        if ASCEND_IS_AIV {
+            pipe_.InitBuffer(ub_x_buf_, 32 * 1024);
+            pipe_.InitBuffer(ub_scratch_buf_, 16 * 1024);
+        }
     }
 
     __aicore__ inline void Process() {
+        if ASCEND_IS_AIV {
         __gm__ AscendSymmHeader* hdr = GetLocalHeader(symm_base_);
         const uint32_t parity = static_cast<uint32_t>(GcLoadSignal(&hdr->recv_parity) & 1LL);
         const int64_t epoch = GcLoadSignal(&hdr->role3_epoch) + 1;
@@ -162,7 +165,7 @@ public:
                 }
             }
 
-            LogicalBlockDesc desc = descs[logical_idx];
+            LogicalBlockDesc desc = LoadLogicalBlockDesc(descs[logical_idx]);
             uint32_t loc_e = static_cast<uint32_t>(desc.local_expert);
             uint32_t valid_m = static_cast<uint32_t>(desc.valid_m);
             uint32_t exp_off = static_cast<uint32_t>(desc.expert_token_offset);
@@ -203,9 +206,9 @@ public:
                         if (batch > chunk_rows) batch = chunk_rows;
                         for (uint32_t bi = 0; bi < batch; ++bi) {
                             uint32_t local_in_peer = (pos + bi) - cum;
-                            RoutedTokenMeta m = peer_meta[src_meta_base + local_in_peer];
+                            RoutedTokenMeta m = LoadRoutedTokenMeta(peer_meta[src_meta_base + local_in_peer]);
                             uint32_t dst_r = (pos + bi) - exp_off;
-                            dst_meta_block[dst_r] = m;
+                            StoreRoutedTokenMeta(dst_meta_block[dst_r], m);
                             dst_sc_block[dst_r] = peer_sc[m.src_token];
 
                             // 经本地 UB 暂存行拉取 H 字节 INT8 激活到 Token Ring
@@ -235,6 +238,7 @@ public:
             AscendC::PipeBarrier<PIPE_ALL>();
             GcFlushScalarCache(symm_base_);
             GcStoreSignal(&hdr->l1_full_count[ring_slot], static_cast<int64_t>(ring_gen + 1));
+        }
         }
     }
 

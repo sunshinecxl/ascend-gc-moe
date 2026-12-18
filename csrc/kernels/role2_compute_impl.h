@@ -40,7 +40,7 @@ public:
         comp_group_id_ = comp_group_id;
         num_comp_groups_ = num_comp_groups;
 
-        if (ASCEND_IS_AIC) {
+        if ASCEND_IS_AIC {
             // AIC 严格片上容量预算：L1=64KB(<<512KB), L0A=16KB(<<64KB), L0B=16KB(<<64KB), L0C=32KB(<<128KB)
             pipe_.InitBuffer(l1_a_buf_, 32 * 1024);
             pipe_.InitBuffer(l1_b_buf_, 32 * 1024);
@@ -68,11 +68,11 @@ public:
         const uint32_t ring_cap = tiling_.ring_capacity;
 
         // 每个计算核组独享的 L2 Handoff 缓冲区（Cube 写 int32 累加和，组内 AIV 读取并反量化）
-        uint8_t* l2_grp = symm_base_ + tiling_.off_l2_workspace +
-                          static_cast<uint64_t>(comp_group_id_) * tiling_.l2_group_stride_bytes;
-        size_t w1_out_bytes = AlignUpSize(static_cast<size_t>(B_M) * 2 * I * sizeof(int32_t), 512);
-        size_t mid_i8_bytes = AlignUpSize(static_cast<size_t>(B_M) * I * sizeof(int8_t), 512);
-        size_t mid_sc_bytes = AlignUpSize(static_cast<size_t>(B_M) * sizeof(float), 512);
+        GM_ADDR l2_grp = symm_base_ + tiling_.off_l2_workspace +
+                         static_cast<uint64_t>(comp_group_id_) * tiling_.l2_group_stride_bytes;
+        uint64_t w1_out_bytes = AlignUpU64(static_cast<uint64_t>(B_M) * 2ULL * I * sizeof(int32_t), 512ULL);
+        uint64_t mid_i8_bytes = AlignUpU64(static_cast<uint64_t>(B_M) * I * sizeof(int8_t), 512ULL);
+        uint64_t mid_sc_bytes = AlignUpU64(static_cast<uint64_t>(B_M) * sizeof(float), 512ULL);
 
         __gm__ int32_t* w1_i32_out = reinterpret_cast<__gm__ int32_t*>(l2_grp);
         __gm__ int8_t* mid_int8 = reinterpret_cast<__gm__ int8_t*>(l2_grp + w1_out_bytes);
@@ -98,7 +98,7 @@ public:
                 const __gm__ int8_t* x_block = local_x + static_cast<uint64_t>(t0) * H;
                 const __gm__ float* x_sc_block = local_sc + t0;
 
-                if (ASCEND_IS_AIC) {
+                if ASCEND_IS_AIC {
                     RunCubeW1(x_block, w1_shared_nz_, 0, w1_i32_out, valid_m, m_hw, H, I);
                     AscendC::PipeBarrier<PIPE_ALL>();
                     AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(FLAG_W1_DONE);
@@ -160,7 +160,7 @@ public:
             }
             GcFlushScalarCache(symm_base_);
 
-            LogicalBlockDesc desc = descs[logical_idx];
+            LogicalBlockDesc desc = LoadLogicalBlockDesc(descs[logical_idx]);
             uint32_t loc_e = static_cast<uint32_t>(desc.local_expert);
             uint32_t valid_m = static_cast<uint32_t>(desc.valid_m);
             uint32_t m_hw = AlignUpU32(valid_m, 16u);
@@ -171,7 +171,7 @@ public:
             const __gm__ float* x_sc_block = ring_scale + ring_row_base;
             const __gm__ RoutedTokenMeta* meta_block = ring_meta + ring_row_base;
 
-            if (ASCEND_IS_AIC) {
+            if ASCEND_IS_AIC {
                 RunCubeW1(x_block, w1_routed_nz_, loc_e, w1_i32_out, valid_m, m_hw, H, I);
                 AscendC::PipeBarrier<PIPE_ALL>();
                 AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(FLAG_W1_DONE);
@@ -200,7 +200,7 @@ public:
                 auto sc_ub = ub_scatter_buf_.Get<uint16_t>();
                 const __gm__ float* exp_w2_sc = w2_routed_scale_ + static_cast<uint64_t>(loc_e) * H;
                 for (uint32_t r = sub; r < valid_m; r += 2u) {
-                    RoutedTokenMeta m = meta_block[r];
+                    RoutedTokenMeta m = LoadRoutedTokenMeta(meta_block[r]);
                     if (m.src_pe >= 0 && m.src_token >= 0 && m.topk_slot >= 0) {
                         uint64_t dst_off = tiling_.off_combine_buf[parity] +
                             (static_cast<uint64_t>(m.src_token) * combine_slots +
@@ -230,6 +230,7 @@ private:
         uint32_t m_hw,
         uint32_t H,
         uint32_t I) {
+        if ASCEND_IS_AIC {
         auto a_l1 = l1_a_buf_.Get<int8_t>();
         auto b_l1 = l1_b_buf_.Get<int8_t>();
         auto c_l0c = l0c_buf_.Get<int32_t>();
@@ -324,6 +325,7 @@ private:
 #endif
             }
         }
+        }
     }
 
     __aicore__ inline void RunAivSwiGLURequant(
@@ -335,6 +337,7 @@ private:
         __gm__ float* mid_scale,
         uint32_t valid_m,
         uint32_t I) {
+        if ASCEND_IS_AIV {
         const uint32_t sub = GetMixSubAivId();
         const uint32_t n_pairs = I / 16u;
         auto gate_up_ub = ub_vec_a_.Get<float>();
@@ -384,6 +387,7 @@ private:
             }
             GcCopyUbToGm(dst_row, i8_ub, I);
         }
+        }
     }
 
     __aicore__ inline void DequantW2RowToUbBf16(
@@ -392,6 +396,7 @@ private:
         float row_mid_scale,
         const __gm__ float* exp_w2_scale,
         uint32_t H) {
+        if ASCEND_IS_AIV {
         auto i32_ub = ub_vec_a_.Get<int32_t>();
         constexpr uint32_t kChunk = 4096u; // 16KB << 48KB ub_vec_a_
         for (uint32_t h0 = 0; h0 < H; h0 += kChunk) {
@@ -404,6 +409,7 @@ private:
                 dst_bf16_ub.SetValue(h0 + c, FloatToBF16Rint(val));
             }
         }
+        }
     }
 
     __aicore__ inline void RunCubeW2(
@@ -415,6 +421,7 @@ private:
         uint32_t m_hw,
         uint32_t H,
         uint32_t I) {
+        if ASCEND_IS_AIC {
         auto a_l1 = l1_a_buf_.Get<int8_t>();
         auto b_l1 = l1_b_buf_.Get<int8_t>();
         auto c_l0c = l0c_buf_.Get<int32_t>();
@@ -502,6 +509,7 @@ private:
                 AscendC::PipeBarrier<PIPE_ALL>();
 #endif
             }
+        }
         }
     }
 

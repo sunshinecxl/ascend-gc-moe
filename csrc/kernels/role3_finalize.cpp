@@ -23,11 +23,14 @@ public:
         num_aivs_ = num_aivs;
 
         // UB 容量预算：16KB BF16 读入块 + 32KB FP32 累加块 = 48KB（远小于单 AIV 192KB 上限）
-        pipe_.InitBuffer(ub_bf16_buf_, 16 * 1024);
-        pipe_.InitBuffer(ub_fp32_buf_, 32 * 1024);
+        if ASCEND_IS_AIV {
+            pipe_.InitBuffer(ub_bf16_buf_, 16 * 1024);
+            pipe_.InitBuffer(ub_fp32_buf_, 32 * 1024);
+        }
     }
 
     __aicore__ inline void Process() {
+        if ASCEND_IS_AIV {
         __gm__ AscendSymmHeader* hdr = GetLocalHeader(symm_base_);
         const uint32_t parity = static_cast<uint32_t>(GcLoadSignal(&hdr->recv_parity) & 1LL);
         const int64_t epoch = GcLoadSignal(&hdr->role3_epoch) + 1;
@@ -168,6 +171,7 @@ public:
         if (core_id_ == 0) {
             GcStoreSignal(&hdr->recv_parity, static_cast<int64_t>(parity ^ 1u));
             GcStoreSignal(&hdr->role3_epoch, epoch);
+        }
         }
     }
 

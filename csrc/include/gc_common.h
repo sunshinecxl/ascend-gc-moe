@@ -139,6 +139,36 @@ __aicore__ inline uint32_t AlignUpU32(uint32_t v, uint32_t align) {
     return (v + align - 1u) / align * align;
 }
 
+__aicore__ inline uint64_t AlignUpU64(uint64_t v, uint64_t align) {
+    return (v + align - 1ULL) / align * align;
+}
+
+// bisheng 禁止跨 __gm__ 与 Local Memory 直接调用结构体隐式拷贝构造/赋值，改为逐标量字段读写
+__aicore__ inline LogicalBlockDesc LoadLogicalBlockDesc(__gm__ const LogicalBlockDesc& src) {
+    LogicalBlockDesc d{};
+    d.local_expert = src.local_expert;
+    d.valid_m = src.valid_m;
+    d.expert_token_offset = src.expert_token_offset;
+    d.reserved = src.reserved;
+    return d;
+}
+
+__aicore__ inline RoutedTokenMeta LoadRoutedTokenMeta(__gm__ const RoutedTokenMeta& src) {
+    RoutedTokenMeta m{};
+    m.src_pe = src.src_pe;
+    m.src_token = src.src_token;
+    m.topk_slot = src.topk_slot;
+    m.route_weight = src.route_weight;
+    return m;
+}
+
+__aicore__ inline void StoreRoutedTokenMeta(__gm__ RoutedTokenMeta& dst, const RoutedTokenMeta& m) {
+    dst.src_pe = m.src_pe;
+    dst.src_token = m.src_token;
+    dst.topk_slot = m.topk_slot;
+    dst.route_weight = m.route_weight;
+}
+
 inline size_t AlignUpSize(size_t v, size_t align) {
     return (v + align - 1ULL) / align * align;
 }

@@ -134,6 +134,7 @@ inline uint64_t GetSystemCycle() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
 }
 
+// 与 CANN kernel_macros.h 的 `constexpr(g_coreType == ...)` 展开形式保持语法一致（支持 `if ASCEND_IS_AIC` 无外层括号写法）
 #define KERNEL_TASK_TYPE_DEFAULT(x) ((void)0)
 #define ASCEND_IS_AIC (AscendC::SimIsAic())
 #define ASCEND_IS_AIV (AscendC::SimIsAiv())
@@ -350,7 +351,7 @@ namespace ascend_gc_moe {
 // CANN Ascend C 在 MIX 模式下 AIC 的 GetBlockIdx() 为 [0, blockDim)，
 // 而 AIV 的 GetBlockIdx() 按 1:2 展开为 [0, 2 * blockDim)，需除以 GetSubBlockNum() (=2) 还原所属核组 ID。
 __aicore__ inline uint32_t GetMixGroupId() {
-    if (ASCEND_IS_AIC) {
+    if ASCEND_IS_AIC {
         return static_cast<uint32_t>(AscendC::GetBlockIdx());
     }
     int64_t sub_num = AscendC::GetSubBlockNum();
@@ -360,7 +361,7 @@ __aicore__ inline uint32_t GetMixGroupId() {
 
 // 在 MIX_AIC_1_2 混合核组模式下获取组内 AIV 子核编号（0 或 1）
 __aicore__ inline uint32_t GetMixSubAivId() {
-    if (ASCEND_IS_AIC) {
+    if ASCEND_IS_AIC {
         return 0u;
     }
     int64_t sub_num = AscendC::GetSubBlockNum();

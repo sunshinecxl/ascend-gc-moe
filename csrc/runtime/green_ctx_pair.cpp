@@ -6,7 +6,13 @@
 #include <stdexcept>
 #include <string>
 
-#if defined(HOST_NATIVE_SIM)
+#if defined(ASCEND_NPU)
+// 由 ascendc.cmake 自动生成的 NPU 核函数启动包装头文件与 ACLRT_LAUNCH_KERNEL 宏
+#include "aclrtlaunch_role1_dispatch_kernel.h"
+#include "aclrtlaunch_role2_compute_kernel.h"
+#include "aclrtlaunch_role12_spatial_kernel.h"
+#include "aclrtlaunch_role3_finalize_kernel.h"
+#elif defined(HOST_NATIVE_SIM)
 #include "../kernels/role1_dispatch_impl.h"
 #include "../kernels/role2_compute_impl.h"
 #include "../kernels/role3_finalize.cpp"
@@ -24,27 +30,6 @@ ExecPartitionMode GetConfiguredPartitionMode() {
 }
 
 #if defined(ASCEND_NPU)
-
-// External Ascend C kernel launch wrappers compiled by bisheng
-extern "C" void aclrtlaunch_role1_dispatch_kernel(uint32_t blockDim, void* stream,
-                                                 GM_ADDR symm_base, AscendGCMoeTiling tiling);
-extern "C" void aclrtlaunch_role2_compute_kernel(uint32_t blockDim, void* stream,
-                                                GM_ADDR symm_base,
-                                                GM_ADDR w1_routed_nz, GM_ADDR w2_routed_nz,
-                                                GM_ADDR w1_routed_scale, GM_ADDR w2_routed_scale,
-                                                GM_ADDR w1_shared_nz, GM_ADDR w2_shared_nz,
-                                                GM_ADDR w1_shared_scale, GM_ADDR w2_shared_scale,
-                                                AscendGCMoeTiling tiling);
-extern "C" void aclrtlaunch_role12_spatial_kernel(uint32_t blockDim, void* stream,
-                                                  GM_ADDR symm_base,
-                                                  GM_ADDR w1_routed_nz, GM_ADDR w2_routed_nz,
-                                                  GM_ADDR w1_routed_scale, GM_ADDR w2_routed_scale,
-                                                  GM_ADDR w1_shared_nz, GM_ADDR w2_shared_nz,
-                                                  GM_ADDR w1_shared_scale, GM_ADDR w2_shared_scale,
-                                                  AscendGCMoeTiling tiling);
-extern "C" void aclrtlaunch_role3_finalize_kernel(uint32_t blockDim, void* stream,
-                                                 GM_ADDR symm_base, GM_ADDR y_out_bf16,
-                                                 AscendGCMoeTiling tiling);
 
 static void CheckAcl(aclError err, const char* msg) {
     if (err != ACL_SUCCESS) {
@@ -137,13 +122,14 @@ void AscendGreenContextPair::LaunchEager(const LaunchRoleArgs& args, ExecPartiti
         // 避免 Role 2 抢先占满 FFTS 调度队列导致 Role 1 无法启动而死锁。
         {
             ScopedStreamResGuard guard(comm_stream);
-            aclrtlaunch_role1_dispatch_kernel(comm_aivs, comm_stream, args.symm_base, args.tiling);
+            ACLRT_LAUNCH_KERNEL(role1_dispatch_kernel)(
+                comm_aivs, comm_stream, args.symm_base, args.tiling);
         }
         CheckAcl(aclrtRecordEvent(ev_disp_done, comm_stream), "Record ev_disp_done failed");
 
         {
             ScopedStreamResGuard guard(comp_stream);
-            aclrtlaunch_role2_compute_kernel(
+            ACLRT_LAUNCH_KERNEL(role2_compute_kernel)(
                 comp_aics, comp_stream, args.symm_base,
                 args.w1_routed_nz, args.w2_routed_nz, args.w1_routed_scale, args.w2_routed_scale,
                 args.w1_shared_nz, args.w2_shared_nz, args.w1_shared_scale, args.w2_shared_scale,
@@ -158,19 +144,21 @@ void AscendGreenContextPair::LaunchEager(const LaunchRoleArgs& args, ExecPartiti
         }
         {
             ScopedStreamResGuard guard(comp_stream);
-            aclrtlaunch_role3_finalize_kernel(args.tiling.finalize_aivs, root_stream,
-                                             args.symm_base, args.y_out_bf16, args.tiling);
+            ACLRT_LAUNCH_KERNEL(role3_finalize_kernel)(
+                args.tiling.finalize_aivs, root_stream,
+                args.symm_base, args.y_out_bf16, args.tiling);
         }
     } else {
         // Mode B：单根空间切分保底路径，在 root_stream 上顺序下发混合核组算子与 Role 3
         uint32_t total_groups = g_comm + comp_aics;
-        aclrtlaunch_role12_spatial_kernel(
+        ACLRT_LAUNCH_KERNEL(role12_spatial_kernel)(
             total_groups, root_stream, args.symm_base,
             args.w1_routed_nz, args.w2_routed_nz, args.w1_routed_scale, args.w2_routed_scale,
             args.w1_shared_nz, args.w2_shared_nz, args.w1_shared_scale, args.w2_shared_scale,
             args.tiling);
-        aclrtlaunch_role3_finalize_kernel(args.tiling.finalize_aivs, root_stream,
-                                         args.symm_base, args.y_out_bf16, args.tiling);
+        ACLRT_LAUNCH_KERNEL(role3_finalize_kernel)(
+            args.tiling.finalize_aivs, root_stream,
+            args.symm_base, args.y_out_bf16, args.tiling);
     }
 }
 

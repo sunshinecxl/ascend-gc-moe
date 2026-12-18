@@ -1,4 +1,5 @@
 import os
+import sys
 from pathlib import Path
 from setuptools import find_packages, setup
 
@@ -141,6 +142,9 @@ def build_extensions():
         f"-Wl,-rpath,{shmem_lib_dir}",
         f"-Wl,-rpath,{torch_npu_dir / 'lib'}",
     ]
+    conda_lib_dir = Path(sys.prefix) / "lib"
+    if conda_lib_dir.exists():
+        extra_link_args.append(f"-Wl,-rpath,{conda_lib_dir}")
     for cand in ascend_lib_candidates:
         if cand.exists():
             extra_lib_dirs.append(str(cand))

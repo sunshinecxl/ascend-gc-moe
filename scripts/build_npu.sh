@@ -96,13 +96,40 @@ configure_and_build() {
 }
 
 BUILD_DIR="${ROOT}/build_npu"
-if ! configure_and_build "${KERNEL_LIB_TYPE}"; then
-  if [[ "${KERNEL_LIB_TYPE}" == "SHARED" ]]; then
-    echo "=== [WARN] SHARED kernel build failed; falling back to STATIC (-DGC_MOE_KERNEL_LIB_TYPE=STATIC) ===" >&2
-    KEEP_BUILD_NPU=0 configure_and_build "STATIC"
-  else
-    exit 1
+need_rebuild_kernels() {
+  if [[ "${FORCE_REBUILD_NPU:-0}" == "1" ]]; then
+    return 0
   fi
+  local ref_bin="${BUILD_DIR}/probe_green_context_npu"
+  if [[ ! -x "${ref_bin}" && -x "${BUILD_DIR}/bin/probe_green_context_npu" ]]; then
+    ref_bin="${BUILD_DIR}/bin/probe_green_context_npu"
+  fi
+  if [[ ! -x "${ref_bin}" ]]; then
+    return 0
+  fi
+  if [[ ! -f "${BUILD_DIR}/lib/libgc_moe_kernels.so" && ! -f "${BUILD_DIR}/lib/libgc_moe_kernels.a" && ! -f "${BUILD_DIR}/libgc_moe_kernels.a" ]]; then
+    return 0
+  fi
+  local f
+  for f in "${ROOT}/CMakeLists.txt" "${ROOT}/csrc/include/"* "${ROOT}/csrc/kernels/"* "${ROOT}/tests/probe_green_context.cpp"; do
+    if [[ -f "${f}" && "${f}" -nt "${ref_bin}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+if need_rebuild_kernels; then
+  if ! configure_and_build "${KERNEL_LIB_TYPE}"; then
+    if [[ "${KERNEL_LIB_TYPE}" == "SHARED" ]]; then
+      echo "=== [WARN] SHARED kernel build failed; falling back to STATIC (-DGC_MOE_KERNEL_LIB_TYPE=STATIC) ===" >&2
+      KEEP_BUILD_NPU=0 configure_and_build "STATIC"
+    else
+      exit 1
+    fi
+  fi
+else
+  echo "=== [Skip Build] Existing build_npu kernel artifacts are up-to-date (set FORCE_REBUILD_NPU=1 to force rebuild) ==="
 fi
 
 cd "${BUILD_DIR}"
@@ -139,12 +166,39 @@ fi
 
 echo "=== [Step 2] Discovering Python environment with torch + torch_npu ==="
 resolve_torch_npu_python() {
-  if [[ -n "${GC_MOE_PYTHON:-}" ]]; then
-    if [[ -x "${GC_MOE_PYTHON}" ]] && ASCEND_SLOG_PRINT_TO_STDOUT=0 "${GC_MOE_PYTHON}" -c "import torch, torch_npu" >/dev/null 2>&1; then
-      echo "${GC_MOE_PYTHON}"
+  local -a tested_pys=()
+  local -a failed_npu_imports=()
+
+  test_python_cand() {
+    local cand="$1"
+    local cand_prefix cand_ld err_out
+    cand_prefix="$(cd "$(dirname "${cand}")/.." 2>/dev/null && pwd || true)"
+    cand_ld="${LD_LIBRARY_PATH:-}"
+    if [[ -n "${cand_prefix}" && -d "${cand_prefix}/lib" ]]; then
+      cand_ld="${cand_prefix}/lib:${cand_ld}"
+    fi
+    if err_out="$(ASCEND_SLOG_PRINT_TO_STDOUT=0 LD_LIBRARY_PATH="${cand_ld}" "${cand}" -c "import torch, torch_npu" 2>&1)"; then
+      echo "${cand}"
       return 0
     fi
-    echo "[ERROR] 指定的 GC_MOE_PYTHON=${GC_MOE_PYTHON} 不存在或无法导入 torch / torch_npu！" >&2
+    if ASCEND_SLOG_PRINT_TO_STDOUT=0 LD_LIBRARY_PATH="${cand_ld}" "${cand}" -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('torch_npu') else 1)" >/dev/null 2>&1; then
+      failed_npu_imports+=("${cand} -> ${err_out}")
+    fi
+    return 1
+  }
+
+  if [[ -n "${GC_MOE_PYTHON:-}" ]]; then
+    if [[ -x "${GC_MOE_PYTHON}" && ! -d "${GC_MOE_PYTHON}" ]]; then
+      local explicit_out=""
+      explicit_out="$(test_python_cand "${GC_MOE_PYTHON}")" && {
+        echo "${explicit_out}"
+        return 0
+      }
+      echo "[ERROR] 指定的 GC_MOE_PYTHON=${GC_MOE_PYTHON} 无法导入 torch / torch_npu：" >&2
+      ASCEND_SLOG_PRINT_TO_STDOUT=0 "${GC_MOE_PYTHON}" -c "import torch, torch_npu" >&2 || true
+      return 1
+    fi
+    echo "[ERROR] 指定的 GC_MOE_PYTHON=${GC_MOE_PYTHON} 不存在或不可执行！" >&2
     return 1
   fi
 
@@ -152,33 +206,73 @@ resolve_torch_npu_python() {
     "$(command -v python3 2>/dev/null || true)"
     "$(command -v python 2>/dev/null || true)"
     "${CONDA_PREFIX:+${CONDA_PREFIX}/bin/python3}"
+    "${CONDA_PREFIX:+${CONDA_PREFIX}/bin/python}"
     "/usr/local/bin/python3"
-    /usr/local/python*/bin/python3
-    /root/miniconda3/envs/*/bin/python3
-    /root/anaconda3/envs/*/bin/python3
-    /root/miniforge3/envs/*/bin/python3
-    /root/miniconda3/bin/python3
-    /root/anaconda3/bin/python3
-    /root/miniforge3/bin/python3
-    /home/cxl/miniconda3/envs/*/bin/python3
-    /home/cxl/anaconda3/envs/*/bin/python3
-    /home/cxl/miniforge3/envs/*/bin/python3
-    /home/cxl/miniconda3/bin/python3
-    /home/cxl/anaconda3/bin/python3
-    /home/cxl/miniforge3/bin/python3
+    /usr/local/python*/bin/python3*
+    "${HOME}/.conda/envs/"*/bin/python3
+    /root/.conda/envs/*/bin/python3
+    /home/*/.conda/envs/*/bin/python3
+    /root/*conda*/envs/*/bin/python3
+    /root/*conda*/bin/python3
     /home/*/*conda*/envs/*/bin/python3
     /home/*/*conda*/bin/python3
-    /opt/conda/envs/*/bin/python3
-    /opt/conda/bin/python3
+    /opt/*conda*/envs/*/bin/python3
+    /opt/*conda*/bin/python3
     /usr/local/*conda*/envs/*/bin/python3
     /usr/local/*conda*/bin/python3
+    /data/*conda*/envs/*/bin/python3
+    /data/*/*conda*/envs/*/bin/python3
+    /data/*venv*/bin/python3
+    /mnt/*conda*/envs/*/bin/python3
+    /workspace/*conda*/envs/*/bin/python3
+    /workspace/*venv*/bin/python3
+    /work/*venv*/bin/python3
+    /ssd/*conda*/envs/*/bin/python3
     /root/*venv*/bin/python3
-    /home/cxl/*venv*/bin/python3
+    /home/*/*venv*/bin/python3
     /opt/*venv*/bin/python3
     /usr/bin/python3*
   )
 
-  local cand
+  # 额外通过已安装的 conda 命令枚举全部环境路径（覆盖自定义 envs_dirs）
+  local conda_bin
+  for conda_bin in \
+    "$(command -v conda 2>/dev/null || true)" \
+    /root/*conda*/bin/conda \
+    /home/*/*conda*/bin/conda \
+    /opt/*conda*/bin/conda \
+    /usr/local/*conda*/bin/conda \
+    /data/*conda*/bin/conda; do
+    if [[ -n "${conda_bin}" && -x "${conda_bin}" && ! -d "${conda_bin}" ]]; then
+      local env_dir
+      while IFS= read -r env_dir; do
+        [[ -n "${env_dir}" && -d "${env_dir}/bin" ]] || continue
+        cands+=("${env_dir}/bin/python3" "${env_dir}/bin/python")
+      done < <("${conda_bin}" info --envs 2>/dev/null | awk 'NF && $1 !~ /^#/ {print $NF}' || true)
+      break
+    fi
+  done
+
+  # 若常规目录未命中，在常见根目录有界扫描 torch_npu 目录并反推对应的 Python 解释器
+  local -a search_roots=()
+  local sr
+  for sr in /root /home/* /opt /usr/local /data /mnt /workspace /work /ssd; do
+    [[ -d "${sr}" ]] && search_roots+=("${sr}")
+  done
+  if [[ ${#search_roots[@]} -gt 0 ]]; then
+    local pkg_dir env_root
+    while IFS= read -r pkg_dir; do
+      [[ -n "${pkg_dir}" ]] || continue
+      env_root="$(dirname "$(dirname "$(dirname "$(dirname "${pkg_dir}")")")")"
+      if [[ -x "${env_root}/bin/python3" ]]; then
+        cands+=("${env_root}/bin/python3")
+      elif [[ -x "${env_root}/bin/python" ]]; then
+        cands+=("${env_root}/bin/python")
+      fi
+    done < <(find "${search_roots[@]}" -maxdepth 8 -type d -name "torch_npu" 2>/dev/null || true)
+  fi
+
+  local cand matched=""
   local seen=""
   for cand in "${cands[@]}"; do
     [[ -n "${cand}" && -x "${cand}" && ! -d "${cand}" ]] || continue
@@ -186,11 +280,34 @@ resolve_torch_npu_python() {
       *":${cand}:"*) continue ;;
     esac
     seen="${seen}:${cand}"
-    if ASCEND_SLOG_PRINT_TO_STDOUT=0 "${cand}" -c "import torch, torch_npu" >/dev/null 2>&1; then
-      echo "${cand}"
+    tested_pys+=("${cand}")
+    if matched="$(test_python_cand "${cand}")"; then
+      echo "${matched}"
       return 0
     fi
   done
+
+  echo "[DIAG] 已扫描本机 Python 解释器数量: ${#tested_pys[@]}" >&2
+  if [[ ${#tested_pys[@]} -gt 0 ]]; then
+    local p
+    for p in "${tested_pys[@]}"; do
+      echo "  - ${p}" >&2
+    done
+  fi
+  if [[ ${#failed_npu_imports[@]} -gt 0 ]]; then
+    echo "[DIAG] 发现已安装 torch_npu 但导入报错的环境：" >&2
+    for p in "${failed_npu_imports[@]}"; do
+      echo "  * ${p}" >&2
+    done
+  fi
+  if command -v docker >/dev/null 2>&1; then
+    local containers=""
+    containers="$(docker ps --format '  - {{.ID}}  {{.Names}}  ({{.Image}})' 2>/dev/null || true)"
+    if [[ -n "${containers}" ]]; then
+      echo "[DIAG] 检测到宿主机正在运行的容器（若 torch_npu 安装在容器内，请先 docker exec 进入容器再执行 build_npu.sh）：" >&2
+      echo "${containers}" >&2
+    fi
+  fi
   return 1
 }
 
@@ -203,7 +320,11 @@ if ! PYTHON_BIN="$(resolve_torch_npu_python)"; then
 fi
 
 PYTHON_BIN_DIR="$(dirname "${PYTHON_BIN}")"
+PYTHON_PREFIX_DIR="$(cd "${PYTHON_BIN_DIR}/.." 2>/dev/null && pwd || true)"
 export PATH="${PYTHON_BIN_DIR}:${PATH}"
+if [[ -n "${PYTHON_PREFIX_DIR}" && -d "${PYTHON_PREFIX_DIR}/lib" ]]; then
+  export LD_LIBRARY_PATH="${PYTHON_PREFIX_DIR}/lib:${LD_LIBRARY_PATH:-}"
+fi
 echo "=== [Step 2] Using Python: ${PYTHON_BIN} ==="
 ASCEND_SLOG_PRINT_TO_STDOUT=0 "${PYTHON_BIN}" -c "import torch, torch_npu; print('torch=' + torch.__version__, 'torch_npu=' + torch_npu.__version__)"
 

@@ -68,20 +68,21 @@ def build_extensions():
         )
 
     build_npu_dir = ROOT / "build_npu"
-    kernel_lib_dirs = [str(build_npu_dir)]
-    for sub in ("lib", "lib64"):
-        if (build_npu_dir / sub).exists():
-            kernel_lib_dirs.append(str(build_npu_dir / sub))
-    for kpattern in (
-        "libgc_moe_aiv_kernels.a",
-        "libgc_moe_aiv_kernels.so",
-        "libgc_moe_mix_kernels.a",
-        "libgc_moe_mix_kernels.so",
-    ):
+    kernel_lib_dirs = []
+    for base_cand in (build_npu_dir, build_npu_dir / "lib", build_npu_dir / "lib64"):
+        if base_cand.exists():
+            kernel_lib_dirs.append(str(base_cand))
+    found_kernel_lib = False
+    for kpattern in ("libgc_moe_kernels.so", "libgc_moe_kernels.a"):
         for found in build_npu_dir.rglob(kpattern):
+            found_kernel_lib = True
             parent = str(found.parent)
             if parent not in kernel_lib_dirs:
                 kernel_lib_dirs.append(parent)
+    if not found_kernel_lib:
+        raise RuntimeError(
+            f"未在 {build_npu_dir} 下找到 libgc_moe_kernels.so 或 libgc_moe_kernels.a，请先确保 `cmake --build` 成功！"
+        )
 
     generated_inc_dirs = []
     for hdr in build_npu_dir.rglob("aclrtlaunch_*.h"):
@@ -89,40 +90,50 @@ def build_extensions():
         if parent not in generated_inc_dirs:
             generated_inc_dirs.append(parent)
 
+    ascend_inc_candidates = [
+        Path(ascend_home) / "include",
+        Path(ascend_home) / "runtime" / "include",
+        Path(ascend_home) / "aarch64-linux" / "include",
+    ]
+    ascend_lib_candidates = [
+        Path(ascend_home) / "lib64",
+        Path(ascend_home) / "runtime" / "lib64",
+        Path(ascend_home) / "aarch64-linux" / "lib64",
+    ]
+
     torch_npu_dir = Path(torch_npu.__file__).resolve().parent
     libs = ["ascendcl", "runtime"]
-    if (
-        (Path(ascend_home) / "lib64" / "libascendc_runtime.so").exists()
-        or (Path(ascend_home) / "runtime" / "lib64" / "libascendc_runtime.so").exists()
-    ):
+    if any((cand / "libascendc_runtime.so").exists() for cand in ascend_lib_candidates):
         libs.append("ascendc_runtime")
-    libs.extend([shmem_lib_name, "gc_moe_aiv_kernels", "gc_moe_mix_kernels", "torch_npu"])
+    libs.extend([shmem_lib_name, "gc_moe_kernels", "torch_npu"])
 
     extra_inc_dirs = [
         str(ROOT / "csrc" / "include"),
         str(ROOT / "csrc" / "kernels"),
         str(ROOT / "csrc" / "runtime"),
-        f"{ascend_home}/include",
         str(shmem_inc_dir),
         str(torch_npu_dir / "include"),
         *generated_inc_dirs,
     ]
-    if (Path(ascend_home) / "runtime" / "include").exists():
-        extra_inc_dirs.append(f"{ascend_home}/runtime/include")
+    for cand in ascend_inc_candidates:
+        if cand.exists():
+            extra_inc_dirs.append(str(cand))
 
     extra_lib_dirs = [
-        f"{ascend_home}/lib64",
         str(shmem_lib_dir),
         str(torch_npu_dir / "lib"),
         *kernel_lib_dirs,
     ]
     extra_link_args = [
         f"-Wl,-rpath,{shmem_lib_dir}",
-        f"-Wl,-rpath,{ascend_home}/lib64",
+        f"-Wl,-rpath,{torch_npu_dir / 'lib'}",
     ]
-    if (Path(ascend_home) / "runtime" / "lib64").exists():
-        extra_lib_dirs.append(f"{ascend_home}/runtime/lib64")
-        extra_link_args.append(f"-Wl,-rpath,{ascend_home}/runtime/lib64")
+    for cand in ascend_lib_candidates:
+        if cand.exists():
+            extra_lib_dirs.append(str(cand))
+            extra_link_args.append(f"-Wl,-rpath,{cand}")
+    for kdir in kernel_lib_dirs:
+        extra_link_args.append(f"-Wl,-rpath,{kdir}")
 
     return [
         CppExtension(

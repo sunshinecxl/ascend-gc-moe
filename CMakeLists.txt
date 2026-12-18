@@ -190,15 +190,22 @@ function(ascend_gc_resolve_cann_paths)
     message(STATUS "CANN root: ${_resolved_cann} | SOC_VERSION=${_soc} | ASCENDC_CMAKE_DIR=${_cmake_dir}")
 endfunction()
 
-macro(ascend_gc_add_kernel_lib target_name)
+macro(ascend_gc_add_kernel_lib target_name lib_type)
+    # 始终将核函数源文件路径规范为绝对路径：CANN 8.5.2 <target>_host 按绝对路径安装 objects/host_bisheng_obj/<abs>.o，
+    # 若直接传入相对子目录路径会导致 <target>_merge_obj 按相对路径查找 .o 文件失败（build.make:70 Error 1）
+    set(_abs_kernel_srcs "")
+    foreach(_ksrc ${ARGN})
+        get_filename_component(_ksrc_abs "${_ksrc}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+        list(APPEND _abs_kernel_srcs "${_ksrc_abs}")
+    endforeach()
     if(COMMAND ascendc_library)
-        ascendc_library(${target_name} STATIC ${ARGN})
+        ascendc_library(${target_name} ${lib_type} ${_abs_kernel_srcs})
     elseif(COMMAND ascendc_add_library)
-        ascendc_add_library(${target_name} STATIC ${ARGN})
+        ascendc_add_library(${target_name} ${lib_type} ${_abs_kernel_srcs})
     else()
         message(FATAL_ERROR "Neither ascendc_library nor ascendc_add_library is available from ascendc.cmake")
     endif()
-    # 修复 CANN 8.5.2 ascendc.cmake 在 -j 并行下 <target>_merge_obj 可能早于 <target>_host 安装完成触发的竞态失败
+    # 修复 CANN 8.5.2 ascendc.cmake 在并行构建下 <target>_merge_obj 早于 <target>_host 安装完成触发的竞态失败
     if(TARGET ${target_name}_merge_obj AND TARGET ${target_name}_host)
         add_dependencies(${target_name}_merge_obj ${target_name}_host)
     endif()
@@ -456,52 +463,74 @@ elseif(RUN_MODE STREQUAL "npu")
         include_directories("${ACLSHMEM_INCLUDE_DIR}")
     endif()
 
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND AND NOT DEFINED ASCEND_PYTHON_EXECUTABLE)
+        set(ASCEND_PYTHON_EXECUTABLE "${Python3_EXECUTABLE}" CACHE FILEPATH "Python3 executable for AscendC tools" FORCE)
+    endif()
+
     if(ASCENDC_CMAKE_DIR AND EXISTS "${ASCENDC_CMAKE_DIR}/ascendc.cmake")
         include("${ASCENDC_CMAKE_DIR}/ascendc.cmake")
     else()
         find_package(ASC REQUIRED)
     endif()
 
-    # 按 KERNEL_TYPE_AIV_ONLY 与 KERNEL_TYPE_MIX_AIC_1_2 同质拆分 NPU 静态库目标，
-    # 防止异构核型混编导致 CANN ascendc_pack_kernel / merge_obj 打包失败
-    ascend_gc_add_kernel_lib(gc_moe_aiv_kernels
-        csrc/kernels/role1_dispatch.cpp
-        csrc/kernels/role3_finalize.cpp
+    # 将全部 6 个 Ascend C 核函数整合进单一 ascendc_library 目标，默认使用 SHARED（匹配 vllm-ascend 在 CANN 8.5 + 910C 实测规范，
+    # 自动对 <target>_host ExternalProject 注入 -fPIC 并规避多 ascendc_library 实例导致的 function.cmake 冲突）
+    set(GC_MOE_KERNEL_LIB_TYPE "SHARED" CACHE STRING "AscendC NPU kernel library type: SHARED | STATIC")
+    ascend_gc_add_kernel_lib(gc_moe_kernels ${GC_MOE_KERNEL_LIB_TYPE}
+        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/role1_dispatch.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/role2_compute.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/role12_spatial.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/role3_finalize.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/probe_kernels.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/probe_comp_kernel.cpp"
     )
-    ascend_gc_add_kernel_lib(gc_moe_mix_kernels
-        csrc/kernels/role2_compute.cpp
-        csrc/kernels/role12_spatial.cpp
+    if(USE_ACLSHMEM_DEVICE_API)
+        ascend_gc_kernel_defs(gc_moe_kernels ASCEND_NPU USE_ACLSHMEM_DEVICE_API ASCENDC_KERNEL_SOURCE)
+        ascend_gc_kernel_incs(gc_moe_kernels "${ACLSHMEM_INCLUDE_DIR}")
+    else()
+        ascend_gc_kernel_defs(gc_moe_kernels ASCEND_NPU ASCENDC_KERNEL_SOURCE)
+    endif()
+
+    set(_probe_inc_dirs
+        "${CMAKE_BINARY_DIR}/include/gc_moe_kernels"
+        "${CMAKE_BINARY_DIR}/include"
+        "${ASCEND_HOME_PATH}/include"
+        "${ASCEND_HOME_PATH}/runtime/include"
     )
-    foreach(_moe_klib gc_moe_aiv_kernels gc_moe_mix_kernels)
-        if(USE_ACLSHMEM_DEVICE_API)
-            ascend_gc_kernel_defs(${_moe_klib} ASCEND_NPU USE_ACLSHMEM_DEVICE_API ASCENDC_KERNEL_SOURCE)
-            ascend_gc_kernel_incs(${_moe_klib} "${ACLSHMEM_INCLUDE_DIR}")
-        else()
-            ascend_gc_kernel_defs(${_moe_klib} ASCEND_NPU ASCENDC_KERNEL_SOURCE)
+    if(EXISTS "${ASCEND_HOME_PATH}/aarch64-linux/include")
+        list(APPEND _probe_inc_dirs "${ASCEND_HOME_PATH}/aarch64-linux/include")
+    endif()
+
+    set(_probe_lib_dirs
+        "${CMAKE_BINARY_DIR}"
+        "${CMAKE_BINARY_DIR}/lib"
+        "${CMAKE_BINARY_DIR}/lib64"
+        "${ASCEND_HOME_PATH}/lib64"
+        "${ASCEND_HOME_PATH}/runtime/lib64"
+    )
+    if(EXISTS "${ASCEND_HOME_PATH}/aarch64-linux/lib64")
+        list(APPEND _probe_lib_dirs "${ASCEND_HOME_PATH}/aarch64-linux/lib64")
+    endif()
+
+    set(_probe_extra_libs ascendcl runtime pthread)
+    foreach(_rt_dir
+        "${ASCEND_HOME_PATH}/lib64"
+        "${ASCEND_HOME_PATH}/runtime/lib64"
+        "${ASCEND_HOME_PATH}/aarch64-linux/lib64"
+    )
+        if(EXISTS "${_rt_dir}/libascendc_runtime.so")
+            list(APPEND _probe_extra_libs ascendc_runtime)
+            break()
         endif()
     endforeach()
 
-    ascend_gc_add_kernel_lib(probe_comm_kernels
-        csrc/kernels/probe_kernels.cpp
-    )
-    ascend_gc_kernel_defs(probe_comm_kernels ASCEND_NPU ASCENDC_KERNEL_SOURCE)
-
-    ascend_gc_add_kernel_lib(probe_comp_kernels
-        csrc/kernels/probe_comp_kernel.cpp
-    )
-    ascend_gc_kernel_defs(probe_comp_kernels ASCEND_NPU ASCENDC_KERNEL_SOURCE)
-
     add_executable(probe_green_context_npu tests/probe_green_context.cpp)
     target_compile_definitions(probe_green_context_npu PRIVATE ASCEND_NPU)
-    target_include_directories(probe_green_context_npu PRIVATE
-        ${CMAKE_BINARY_DIR}/include/probe_comm_kernels
-        ${CMAKE_BINARY_DIR}/include/probe_comp_kernels
-        ${ASCEND_HOME_PATH}/include
-        ${ASCEND_HOME_PATH}/runtime/include
+    target_include_directories(probe_green_context_npu PRIVATE ${_probe_inc_dirs})
+    target_link_directories(probe_green_context_npu PRIVATE ${_probe_lib_dirs})
+    set_target_properties(probe_green_context_npu PROPERTIES
+        BUILD_RPATH "${CMAKE_BINARY_DIR};${CMAKE_BINARY_DIR}/lib;${CMAKE_BINARY_DIR}/lib64;${ASCEND_HOME_PATH}/lib64;${ASCEND_HOME_PATH}/runtime/lib64;${ASCEND_HOME_PATH}/aarch64-linux/lib64"
     )
-    target_link_directories(probe_green_context_npu PRIVATE
-        ${ASCEND_HOME_PATH}/lib64
-        ${ASCEND_HOME_PATH}/runtime/lib64
-    )
-    target_link_libraries(probe_green_context_npu PRIVATE probe_comm_kernels probe_comp_kernels ascendcl runtime pthread)
+    target_link_libraries(probe_green_context_npu PRIVATE gc_moe_kernels ${_probe_extra_libs})
 endif()

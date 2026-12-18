@@ -3,18 +3,36 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-for env_file in \
-  "${ASCEND_HOME_PATH:-}/set_env.sh" \
-  "${ASCEND_HOME_PATH:-}/../set_env.sh" \
-  "/usr/local/Ascend/ascend-toolkit/set_env.sh" \
-  "/usr/local/Ascend/cann/set_env.sh" \
-  "${HOME}/Ascend/ascend-toolkit/set_env.sh"; do
-  if [[ -n "${env_file}" && -f "${env_file}" ]]; then
-    # shellcheck disable=SC1090
-    source "${env_file}"
-    break
-  fi
-done
+# 避免与外部环境已有 ASCEND_HOME_PATH（如 cann-8.5.2）发生多 CANN 路径冲突：
+# 若 ASCEND_HOME_PATH 已指向有效目录则仅尝试加载其自身的环境变量脚本
+if [[ -n "${ASCEND_HOME_PATH:-}" && -d "${ASCEND_HOME_PATH}" ]]; then
+  for env_file in \
+    "${ASCEND_HOME_PATH}/set_env.sh" \
+    "${ASCEND_HOME_PATH}/bin/setenv.bash"; do
+    if [[ -f "${env_file}" ]]; then
+      # shellcheck disable=SC1090
+      source "${env_file}"
+      break
+    fi
+  done
+else
+  for env_file in \
+    "/usr/local/Ascend/cann-8.5.2/set_env.sh" \
+    "/usr/local/Ascend/cann/set_env.sh" \
+    "/usr/local/Ascend/ascend-toolkit/set_env.sh" \
+    "${HOME}/Ascend/cann/set_env.sh" \
+    "${HOME}/Ascend/ascend-toolkit/set_env.sh"; do
+    if [[ -f "${env_file}" ]]; then
+      # shellcheck disable=SC1090
+      source "${env_file}"
+      break
+    fi
+  done
+fi
+
+# 开启 CANN 报错日志即时终端输出（仅 ERROR 级别 3），确保底层打包工具失败原因直接可见
+export ASCEND_SLOG_PRINT_TO_STDOUT="${ASCEND_SLOG_PRINT_TO_STDOUT:-1}"
+export ASCEND_GLOBAL_LOG_LEVEL="${ASCEND_GLOBAL_LOG_LEVEL:-3}"
 
 # 自动探测并加载 cann-shmem 的 set_env.sh（官方默认导出 SHMEM_HOME_PATH）
 for shmem_env in \
@@ -39,25 +57,51 @@ if [[ -z "${SHMEM_HOME:-}" && -n "${SHMEM_HOME_PATH:-}" ]]; then
   export SHMEM_HOME="${SHMEM_HOME_PATH}"
 fi
 
+# 限制并发构建度（默认 8），防止鲲鹏高核数服务器下 ExternalProject / recompile_binary 落盘竞态
+BUILD_JOBS="${GC_MOE_BUILD_JOBS:-8}"
+KERNEL_LIB_TYPE="${GC_MOE_KERNEL_LIB_TYPE:-SHARED}"
+
+configure_and_build() {
+  local lib_type="$1"
+  local build_dir="${ROOT}/build_npu"
+  if [[ "${KEEP_BUILD_NPU:-0}" != "1" ]]; then
+    rm -rf "${build_dir}"
+  fi
+  mkdir -p "${build_dir}"
+  cd "${build_dir}"
+
+  local cmake_args=(-DRUN_MODE=npu "-DGC_MOE_KERNEL_LIB_TYPE=${lib_type}")
+  if [[ -n "${SOC_VERSION:-}" ]]; then
+    cmake_args+=(-DSOC_VERSION="${SOC_VERSION}")
+  fi
+  if [[ -n "${SHMEM_HOME:-}" ]]; then
+    cmake_args+=(-DSHMEM_HOME="${SHMEM_HOME}")
+  fi
+
+  cmake "${ROOT}" "${cmake_args[@]}"
+  if ! cmake --build . -j"${BUILD_JOBS}"; then
+    echo "=== [WARN] Build (${lib_type}, -j${BUILD_JOBS}) failed; inspecting *_merge_obj build.make and retrying --verbose -j1 ===" >&2
+    for mk in CMakeFiles/*_merge_obj.dir/build.make; do
+      if [[ -f "${mk}" ]]; then
+        echo "--- ${mk} (lines 50-95) ---" >&2
+        sed -n '50,95p' "${mk}" >&2
+      fi
+    done
+    cmake --build . --verbose -j1
+  fi
+}
+
 BUILD_DIR="${ROOT}/build_npu"
-# 默认清理旧的 build_npu，防止 ascendc.cmake ExternalProject 与 auto_gen 残留状态干扰增量构建
-if [[ "${KEEP_BUILD_NPU:-0}" != "1" ]]; then
-  rm -rf "${BUILD_DIR}"
+if ! configure_and_build "${KERNEL_LIB_TYPE}"; then
+  if [[ "${KERNEL_LIB_TYPE}" == "SHARED" ]]; then
+    echo "=== [WARN] SHARED kernel build failed; falling back to STATIC (-DGC_MOE_KERNEL_LIB_TYPE=STATIC) ===" >&2
+    KEEP_BUILD_NPU=0 configure_and_build "STATIC"
+  else
+    exit 1
+  fi
 fi
-mkdir -p "${BUILD_DIR}"
+
 cd "${BUILD_DIR}"
-
-CMAKE_ARGS=(-DRUN_MODE=npu)
-if [[ -n "${SOC_VERSION:-}" ]]; then
-  CMAKE_ARGS+=(-DSOC_VERSION="${SOC_VERSION}")
-fi
-if [[ -n "${SHMEM_HOME:-}" ]]; then
-  CMAKE_ARGS+=(-DSHMEM_HOME="${SHMEM_HOME}")
-fi
-
-cmake "${ROOT}" "${CMAKE_ARGS[@]}"
-cmake --build . -j"$(nproc)"
-
 echo "=== [Step 1] Running Stage-0 Green Context Co-Residency Probe on Ascend 910C ==="
 if [[ -x "./probe_green_context_npu" ]]; then
   ./probe_green_context_npu
@@ -70,4 +114,5 @@ fi
 
 echo "=== [Step 2] Building ascend_gc_moe_ext torch_npu extension ==="
 cd "${ROOT}"
+export MAX_JOBS="${BUILD_JOBS}"
 ASCEND_NPU=1 pip install --no-build-isolation -e .

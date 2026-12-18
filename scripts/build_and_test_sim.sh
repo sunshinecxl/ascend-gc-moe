@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# 阶段一：零依赖 C++20 本地多线程达芬奇仿真编译与验证脚本（可在 macOS / Linux 直接运行）
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

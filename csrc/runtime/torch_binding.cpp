@@ -1,3 +1,4 @@
+// PyTorch / torch_npu Pybind11 扩展绑定：暴露对称堆管理、NZ 预打包与 w8a8_gc_moe 算子下发接口
 #include <torch/extension.h>
 #include <cstdint>
 #include <memory>
@@ -132,7 +133,7 @@ void PyLaunchW8A8GcMoe(
     uint32_t T = static_cast<uint32_t>(x_int8.size(0));
     TORCH_CHECK(T <= holder->capacity, "tokens exceed workspace capacity");
 
-    // Stage caller inputs into symmetric memory header offsets
+    // 将调用方输入异步拷贝进对称堆的预设偏移区域，随后按 Heuristic BlockM 驱动图捕获或重放
     auto copy_in = [&](uint64_t off, const torch::Tensor& src) {
         if (src.numel() == 0) return;
         aclrtMemcpyAsync(holder->ws.local_base + off, src.nbytes(),

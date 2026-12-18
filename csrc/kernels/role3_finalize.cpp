@@ -1,4 +1,7 @@
-#ifndef ASCENDC_KERNEL_SOURCE
+// Role 3 收尾与 Combine 归约核函数（AIV_ONLY）：
+// 同一 Kernel 内拆分为 Bookkeeping（元信息重置与就绪发布）和 Combine（定序累加输出 BF16）双半区并发执行，
+// 彻底消除尾随 Tag-2 跨卡全局栅栏。
+#if !defined(HOST_NATIVE_SIM) && !defined(ASCENDC_KERNEL_SOURCE)
 #define ASCENDC_KERNEL_SOURCE
 #endif
 #include "../include/gc_dcci_barrier.h"
@@ -19,7 +22,7 @@ public:
         core_id_ = core_id;
         num_aivs_ = num_aivs;
 
-        // UB budget: 16KB BF16 read chunk + 32KB FP32 accumulator chunk = 48KB << 192KB
+        // UB 容量预算：16KB BF16 读入块 + 32KB FP32 累加块 = 48KB（远小于单 AIV 192KB 上限）
         pipe_.InitBuffer(ub_bf16_buf_, 16 * 1024);
         pipe_.InitBuffer(ub_fp32_buf_, 32 * 1024);
     }
@@ -42,13 +45,13 @@ public:
         uint32_t num_bookkeeping = (num_aivs_ >= 8u) ? 4u : (num_aivs_ > 1u ? 1u : 0u);
 
         // =========================================================================
-        // Concurrent Half 1: Bookkeeping AIVs (no trailing Tag-2 cross-rank barrier!)
+        // 并发半区 1：Bookkeeping AIV（发布 combine_ready，清零已消费矩阵与 Ring，免除尾随 Tag-2 栅栏）
         // =========================================================================
         if (core_id_ < num_bookkeeping || num_aivs_ == 1u) {
             uint32_t bk_id = (num_aivs_ == 1u) ? 0u : core_id_;
             uint32_t bk_cnt = (num_aivs_ == 1u) ? 1u : num_bookkeeping;
 
-            // 1. Publish combine readiness to all peers
+            // 1. 向全体对等 Die 通知本卡完成所有 Scatter 写入
             for (uint32_t pe = bk_id; pe < P; pe += bk_cnt) {
                 __gm__ AscendSymmHeader* peer_hdr = GetPeerHeader(hdr, pe);
 #if defined(ASCEND_NPU) && defined(USE_ACLSHMEM_DEVICE_API)
@@ -64,7 +67,7 @@ public:
             aclshmem_quiet();
 #endif
 
-            // 2. Clear consumed generation's expert_recv_matrix[parity] & ring signals
+            // 2. 清零本轮已消费奇偶页的 expert_recv_matrix[parity] 与已用 Ring 信号
             uint32_t matrix_len = e_local * P;
             for (uint32_t idx = bk_id; idx < matrix_len; idx += bk_cnt) {
                 GcStoreSignal(&hdr->expert_recv_matrix[parity][idx], 0LL);
@@ -79,7 +82,7 @@ public:
         }
 
         // =========================================================================
-        // Concurrent Half 2: Combine Reduction AIVs
+        // 并发半区 2：Combine 归约 AIV（按 Token 所属专家按需等待并做 UB FP32 定序累加）
         // =========================================================================
         if (core_id_ >= num_bookkeeping || num_aivs_ == 1u) {
             uint32_t cb_id = (num_aivs_ == 1u) ? 0u : (core_id_ - num_bookkeeping);
@@ -94,7 +97,7 @@ public:
                 auto bf16_ub = ub_bf16_buf_.Get<uint16_t>();
                 auto fp32_ub = ub_fp32_buf_.Get<float>();
 
-                // Token-specific peer wait: wait only for peers that actually own tokens in my slice
+                // 按 Token 粒度精确等待真正持有该 Token 专家的源 PE（跳过空转无关 PE）
                 uint32_t peer_checked_mask = 0u;
                 for (uint32_t t = cb_id; t < T; t += cb_cnt) {
                     for (uint32_t j = 0; j < k; ++j) {
@@ -116,7 +119,7 @@ public:
                         }
                     }
 
-                    // Reduce k (+1 shared) slots in fixed slot order in FP32 inside UB
+                    // 在 UB 中按固定 slot 顺序进行 FP32 累加求值，保障跨运行比特级确定性
                     const uint32_t chunk_h = 1024u;
                     for (uint32_t h0 = 0; h0 < H; h0 += chunk_h) {
                         uint32_t ch = H - h0;
@@ -158,7 +161,7 @@ public:
             }
         }
 
-        // Local barrier within Role 3 partition, then flip recv_parity & advance role3_epoch
+        // Role 3 分区内部软同步完成后，由 0 号核翻转双缓冲 parity 并推进 role3_epoch
         PartitionSoftBarrier(hdr->finalize_soft_bar, core_id_, num_aivs_, epoch);
         if (core_id_ == 0) {
             GcStoreSignal(&hdr->recv_parity, static_cast<int64_t>(parity ^ 1u));

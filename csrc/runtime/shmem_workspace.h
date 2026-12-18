@@ -1,3 +1,4 @@
+// cann-shmem 对称内存工作区抽象（统一封装 NPU PGAS 堆、CANN CPU GmAlloc 与本地仿真堆）
 #pragma once
 
 #include "../include/gc_common.h"
@@ -7,19 +8,21 @@
 namespace ascend_gc_moe {
 
 struct ShmemWorkspace {
-    uint32_t my_pe = 0;
-    uint32_t num_ranks = 1;
-    uint8_t* local_base = nullptr;
-    size_t total_bytes = 0;
-    bool owns_shmem = false;
-    std::vector<uint64_t> peer_bases;
+    uint32_t my_pe = 0;                  // 当前 Rank（物理/逻辑 Die 编号）
+    uint32_t num_ranks = 1;              // EP 世界规模
+    uint8_t* local_base = nullptr;       // 本卡对称堆基址
+    size_t total_bytes = 0;              // 对称堆总字节数
+    bool owns_shmem = false;             // 是否持有 shmem 运行时生命周期
+    std::vector<uint64_t> peer_bases;    // 所有对等 Rank 的直接访问基址映射表
 
     void InitializeHeaderZero() const;
     void Destroy();
 };
 
+// 生成跨进程引导初始化用的 UniqueId（NPU 下调用 aclshmemx_get_uniqueid）
 std::vector<uint8_t> ShmemGenerateUniqueId();
 
+// 创建并清零初始化当前 Rank 的对称内存工作区，完成对等基址解析
 ShmemWorkspace CreateShmemWorkspace(
     int rank,
     int world_size,

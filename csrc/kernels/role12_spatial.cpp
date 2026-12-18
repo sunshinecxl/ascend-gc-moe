@@ -1,9 +1,11 @@
+// Mode B（软件 Green Context 回退路径）单根核心组空间切分核函数入口：
+// 依赖昇腾 1 Block == 1 物理核组映射 + TPipe::InitBuffer 运行时独立片上空间隔离。
+// 其中 group_id < g_comm 对应的 AIV 承担 Role 1 通信任务（冗余 AIC 立即返回释放），
+// 其余 comp_groups 承担 Role 2 计算与 Direct Partial Scatter 任务。
 #define ASCENDC_KERNEL_SOURCE
 #include "role1_dispatch_impl.h"
 #include "role2_compute_impl.h"
 
-// Mode B Fallback (Software Green Context): Single-Root Core-Group Spatial Split.
-// Uses Ascend's 1 Block == 1 Physical Core Group + runtime TPipe::InitBuffer isolation.
 extern "C" __global__ __aicore__ void role12_spatial_kernel(
     GM_ADDR symm_base,
     GM_ADDR w1_routed_nz,
@@ -21,7 +23,7 @@ extern "C" __global__ __aicore__ void role12_spatial_kernel(
 
     if (group_id < g_comm) {
         if (ASCEND_IS_AIC) {
-            return; // Release the redundant AICs in the communication partition immediately
+            return; // 通信核组中闲置的 Cube 核立即退出
         }
         uint32_t comm_aiv_id = group_id * 2u + AscendC::GetSubBlockIdx();
         ascend_gc_moe::Role1DispatchDevice role1;

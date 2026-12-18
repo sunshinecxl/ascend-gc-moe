@@ -6,30 +6,37 @@
 #include <cmath>
 #include <algorithm>
 
-#ifndef __aicore__
-#if (defined(ASCEND_NPU) && (defined(__AICORE__) || defined(ASCENDC_KERNEL_SOURCE))) || defined(ASCENDC_CPU_DEBUG)
+// Ascend-GC-MoE 公共数据结构、硬件边界常量、对称内存布局及无 libm 设备端辅助函数
+
+#if (defined(ASCEND_NPU) || defined(ASCENDC_CPU_DEBUG)) && (defined(__AICORE__) || defined(ASCENDC_KERNEL_SOURCE))
 #include "kernel_operator.h"
 #else
+// 仅在非 Device Kernel 编译单元（纯 Host CPU/ACL 代码）提供最小宏兜底，避免拉入 kernel_operator.h
+#ifndef __aicore__
 #define __aicore__
+#endif
+#ifndef __gm__
 #define __gm__
+#endif
+#ifndef __global__
 #define __global__
+#endif
 #ifndef GM_ADDR
 #define GM_ADDR uint8_t*
-#endif
 #endif
 #endif
 
 namespace ascend_gc_moe {
 
-// Ascend 910C (single logical Die) architectural bounds
-static constexpr uint32_t ASCEND_910C_AIC_PER_DIE = 24;
-static constexpr uint32_t ASCEND_910C_AIV_PER_DIE = 48;
-static constexpr size_t L1_MAX_BYTES = 512ULL * 1024;
-static constexpr size_t L0AB_MAX_BYTES = 64ULL * 1024;
-static constexpr size_t L0C_MAX_BYTES = 128ULL * 1024;
-static constexpr size_t UB_MAX_BYTES = 192ULL * 1024;
+// 昇腾 910C（单逻辑 Die）硬件资源与片上存储规格上限
+static constexpr uint32_t ASCEND_910C_AIC_PER_DIE = 24;   // 单 Die Cube 核（AIC）数量
+static constexpr uint32_t ASCEND_910C_AIV_PER_DIE = 48;   // 单 Die Vector 核（AIV）数量（固定 1:2 配对）
+static constexpr size_t L1_MAX_BYTES = 512ULL * 1024;     // L1 Buffer 最大容量：512 KB
+static constexpr size_t L0AB_MAX_BYTES = 64ULL * 1024;    // L0A / L0B Buffer 最大容量：各 64 KB
+static constexpr size_t L0C_MAX_BYTES = 128ULL * 1024;    // L0C 累加器最大容量：128 KB
+static constexpr size_t UB_MAX_BYTES = 192ULL * 1024;     // Unified Buffer 最大容量：192 KB
 
-static constexpr uint32_t MAX_RANKS_910C = 16;
+static constexpr uint32_t MAX_RANKS_910C = 16;            // 单台 910C 服务器（8 卡双 Die）最大 EP 规模
 static constexpr uint32_t MAX_EXPERTS = 512;
 static constexpr uint32_t MAX_EXPERTS_PER_DIE = 128;
 static constexpr uint32_t MAX_RING_BLOCKS = 2048;
@@ -37,29 +44,32 @@ static constexpr uint32_t MAX_TOPK_SLOTS = 32;
 static constexpr uint32_t MAX_COMP_GROUPS = 24;
 static constexpr uint32_t MAX_BARRIER_CORES = 48;
 
-// Keep 64B cacheline isolation for every Scalar DCache-updated flag so concurrent DCCI never clobbers neighbors.
+// 所有通过 Scalar DCache 读写的同步标志必须按 64B 缓存行严格隔离，防止并发 DCCI 刷回覆盖相邻变量（False Sharing）。
 struct alignas(64) CachelineSignal {
     int64_t val;
     uint8_t pad[56];
 };
 static_assert(sizeof(CachelineSignal) == 64, "CachelineSignal must be exactly 64 bytes");
 
+// Role 1 生成的路由计算逻辑块描述符（一个物理/逻辑块最多容纳 block_m 个发往同一本地专家的 Token）
 struct alignas(16) LogicalBlockDesc {
-    int32_t local_expert;
-    int32_t valid_m;
-    int32_t expert_token_offset;
+    int32_t local_expert;         // 本 Die 上的本地专家索引 [0, local_experts)
+    int32_t valid_m;              // 块内真实有效 Token 行数 [1, block_m]（末尾对齐至 16 的填充行不计入）
+    int32_t expert_token_offset;  // 该块在该本地专家全部入站 Token 中的起始偏移
     int32_t reserved;
 };
 static_assert(sizeof(LogicalBlockDesc) == 16, "LogicalBlockDesc must be 16 bytes");
 
+// 每个被路由 Token 携带的源端定位与路由权重元数据（用于 Role 2 Direct Partial Scatter 直推回源 Die）
 struct alignas(16) RoutedTokenMeta {
-    int32_t src_pe;
-    int32_t src_token;
-    int32_t topk_slot;
-    float route_weight;
+    int32_t src_pe;               // 源 Rank / Die 编号
+    int32_t src_token;            // 源 Rank 内的局部 Token 下标
+    int32_t topk_slot;            // 在源 Token Top-K 输出槽位中的位置 [0, topk)
+    float route_weight;           // 路由门控权重（SwiGLU 后乘上或下采样前缩放）
 };
 static_assert(sizeof(RoutedTokenMeta) == 16, "RoutedTokenMeta must be 16 bytes");
 
+// 核函数共享的 Tiling 与对称内存字节偏移参数（64B 对齐按值传入 Kernel）
 struct alignas(64) AscendGCMoeTiling {
     uint32_t num_ranks;
     uint32_t my_pe;
@@ -77,9 +87,9 @@ struct alignas(64) AscendGCMoeTiling {
     uint32_t comp_groups;
     uint32_t finalize_aivs;
     uint32_t reserved_pad;
-    uint64_t timeout_cycles;
+    uint64_t timeout_cycles;      // Tag-1 / Combine 等待超时时钟周期上限（0 表示不限）
 
-    // Layout byte offsets relative to symmetric heap base
+    // 各张量缓冲区相对于对称堆基址（symm_base）的字节偏移
     uint64_t off_input_x;
     uint64_t off_input_scale;
     uint64_t off_topk_idx;
@@ -97,19 +107,32 @@ struct alignas(64) AscendGCMoeTiling {
     uint64_t total_symm_bytes;
 };
 
+// 对称堆顶部控制头（512B 对齐），包含 PGAS 对等基址表及全部 64B 隔离的软栅栏/双缓冲信号
 struct alignas(512) AscendSymmHeader {
-    uint64_t peer_bases[MAX_RANKS_910C];
-    CachelineSignal dispatch_soft_bar[MAX_BARRIER_CORES];
-    CachelineSignal finalize_soft_bar[MAX_BARRIER_CORES];
-    CachelineSignal recv_parity;
-    CachelineSignal role3_epoch;
-    CachelineSignal tag1_arrived[MAX_RANKS_910C];
-    CachelineSignal combine_ready[MAX_RANKS_910C];
-    CachelineSignal total_logical_blocks;
-    CachelineSignal expert_recv_matrix[2][MAX_EXPERTS_PER_DIE * MAX_RANKS_910C];
-    CachelineSignal l1_full_count[MAX_RING_BLOCKS];
-    CachelineSignal l1_empty_count[MAX_RING_BLOCKS];
+    uint64_t peer_bases[MAX_RANKS_910C];                                   // 所有 Die 的对称堆地址映射表
+    CachelineSignal dispatch_soft_bar[MAX_BARRIER_CORES];                  // Role 1 通信分区内部软栅栏槽位
+    CachelineSignal finalize_soft_bar[MAX_BARRIER_CORES];                  // Role 3 归约分区内部软栅栏槽位
+    CachelineSignal recv_parity;                                           // 当前轮次双缓冲奇偶标识（0/1，由 Role 3 末尾翻转）
+    CachelineSignal role3_epoch;                                           // 单调递增的执行轮次计数（免主机重置连续重放）
+    CachelineSignal tag1_arrived[MAX_RANKS_910C];                          // Tag-1 跨 Die 路由元数据就绪信号
+    CachelineSignal combine_ready[MAX_RANKS_910C];                         // Role 2 Scatter 完成就绪信号
+    CachelineSignal total_logical_blocks;                                  // (epoch << 32) | n_blocks，由 Role 1 唤醒 Role 2
+    CachelineSignal expert_recv_matrix[2][MAX_EXPERTS_PER_DIE * MAX_RANKS_910C]; // 双缓冲接收矩阵 (src_off << 32 | count)
+    CachelineSignal l1_full_count[MAX_RING_BLOCKS];                        // Token Ring 块级就绪计数（生产者 Role 1 递增）
+    CachelineSignal l1_empty_count[MAX_RING_BLOCKS];                       // Token Ring 块级释放计数（消费者 Role 2 读完后递增）
 };
+
+__aicore__ inline __gm__ AscendSymmHeader* GetLocalHeader(GM_ADDR symm_base) {
+    return reinterpret_cast<__gm__ AscendSymmHeader*>(symm_base);
+}
+
+__aicore__ inline GM_ADDR GetPeerBase(__gm__ const AscendSymmHeader* local_hdr, uint32_t pe) {
+    return reinterpret_cast<GM_ADDR>(static_cast<uintptr_t>(local_hdr->peer_bases[pe]));
+}
+
+__aicore__ inline __gm__ AscendSymmHeader* GetPeerHeader(__gm__ const AscendSymmHeader* local_hdr, uint32_t pe) {
+    return reinterpret_cast<__gm__ AscendSymmHeader*>(GetPeerBase(local_hdr, pe));
+}
 
 __aicore__ inline uint32_t AlignUpU32(uint32_t v, uint32_t align) {
     return (v + align - 1u) / align * align;
@@ -119,11 +142,46 @@ inline size_t AlignUpSize(size_t v, size_t align) {
     return (v + align - 1ULL) / align * align;
 }
 
+// 纯设备端 IEEE-754 偶舍入（Round-Half-to-Even）转 INT32，不依赖 libm 避免 bisheng 链接问题
+__aicore__ inline int32_t RoundHalfToEvenI32(float x) {
+    if (x >= 2147483520.0f) return 2147483647;
+    if (x <= -2147483648.0f) return -2147483647 - 1;
+    float ax = (x < 0.0f) ? -x : x;
+    int32_t trunc_i = static_cast<int32_t>(ax);
+    float frac = ax - static_cast<float>(trunc_i);
+    if (frac > 0.5f || (frac == 0.5f && (trunc_i & 1) != 0)) {
+        trunc_i += 1;
+    }
+    return (x < 0.0f) ? -trunc_i : trunc_i;
+}
+
+// 纯设备端快速 expf(x)：区间缩减 x = k*ln2 + r 后用 6 阶多项式逼近并位移指数域乘以 2^k
+__aicore__ inline float DeviceExpF(float x) {
+    if (x <= -87.3f) return 0.0f;
+    if (x >= 88.0f) x = 88.0f;
+    constexpr float kInvLn2 = 1.4426950408889634f;
+    constexpr float kLn2 = 0.6931471805599453f;
+    int32_t k = RoundHalfToEvenI32(x * kInvLn2);
+    float r = x - static_cast<float>(k) * kLn2;
+    float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f +
+              r * (0.041666668f + r * (0.008333334f + r * 0.0013888889f)))));
+    union {
+        float f;
+        uint32_t u;
+    } scale{};
+    scale.u = static_cast<uint32_t>(k + 127) << 23;
+    return p * scale.f;
+}
+
+// FP32 按 RINT（偶舍入）转 BF16（无 libm，安全透传 quiet NaN）
 __aicore__ inline uint16_t FloatToBF16Rint(float f) {
-    uint32_t u = 0;
-    std::memcpy(&u, &f, sizeof(uint32_t));
+    union {
+        float f;
+        uint32_t u;
+    } bits{f};
+    uint32_t u = bits.u;
     if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
-        return static_cast<uint16_t>((u >> 16) | 0x0040u); // quiet NaN
+        return static_cast<uint16_t>((u >> 16) | 0x0040u); // 保留 quiet NaN
     }
     uint32_t lsb = (u >> 16) & 1u;
     uint32_t rounding_bias = 0x7FFFu + lsb;
@@ -131,13 +189,17 @@ __aicore__ inline uint16_t FloatToBF16Rint(float f) {
     return static_cast<uint16_t>(u >> 16);
 }
 
+// BF16 低位补零还原为 FP32
 __aicore__ inline float BF16ToFloat(uint16_t b) {
-    uint32_t u = static_cast<uint32_t>(b) << 16;
-    float f = 0.0f;
-    std::memcpy(&f, &u, sizeof(float));
-    return f;
+    union {
+        float f;
+        uint32_t u;
+    } bits{};
+    bits.u = static_cast<uint32_t>(b) << 16;
+    return bits.f;
 }
 
+// 启发式选择 Grouped GEMM 分块行高 BlockM（m_hat + sqrt(m_hat) 对齐候选档位，兼顾 Cube 填充率与并行块数）
 inline uint32_t ChooseHeuristicBlockM(uint32_t tokens_per_rank, uint32_t num_ranks,
                                       uint32_t num_experts, uint32_t topk) {
     static constexpr uint32_t kCandidates[] = {16, 32, 64, 96, 128};
@@ -155,6 +217,7 @@ inline uint32_t ChooseHeuristicBlockM(uint32_t tokens_per_rank, uint32_t num_ran
     return 128;
 }
 
+// 统一计算单个对称堆内部所有区域的 512B 对齐字节偏移（Host/Device/Python 共用单一事实源）
 struct AscendSymmLayout {
     uint64_t off_header = 0;
     uint64_t off_input_x = 0;
@@ -212,11 +275,11 @@ struct AscendSymmLayout {
         layout.off_ring_scale = alloc(ring_rows * sizeof(float));
         layout.off_ring_meta = alloc(ring_rows * sizeof(RoutedTokenMeta));
 
-        // Per-compute-group L2 handoff workspace:
-        // - w1_i32_out: [max_block_m, 2 * intermediate] int32_t
-        // - mid_int8:   [max_block_m, intermediate] int8_t
-        // - mid_scale:  [max_block_m] float
-        // - w2_i32_out: [max_block_m, hidden] int32_t
+        // 每个计算核组（1 AIC + 2 AIV）独享的 L2 Handoff 暂存区：
+        // - w1_i32_out: [max_block_m, 2 * intermediate] int32_t（Fixpipe NZ2ND 原始累加结果）
+        // - mid_int8:   [max_block_m, intermediate] int8_t（SwiGLU + 动态量化激活）
+        // - mid_scale:  [max_block_m] float（每行动态量化缩放因子）
+        // - w2_i32_out: [max_block_m, hidden] int32_t（W2 Fixpipe 原始累加结果）
         size_t w1_bytes = AlignUpSize(static_cast<size_t>(max_block_m) * 2 * intermediate * sizeof(int32_t), 512);
         size_t mid_i8_bytes = AlignUpSize(static_cast<size_t>(max_block_m) * intermediate * sizeof(int8_t), 512);
         size_t mid_sc_bytes = AlignUpSize(static_cast<size_t>(max_block_m) * sizeof(float), 512);

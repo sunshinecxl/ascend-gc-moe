@@ -1,3 +1,5 @@
+"""单台昇腾 910C 16-Die（EP16）Decode 阶段多 batch 端到端时延分级 Sweep 基准脚本。"""
+
 import statistics
 import time
 import torch

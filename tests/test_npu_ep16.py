@@ -1,3 +1,5 @@
+"""单台昇腾 910C 16-Die（EP16）上板精度与 aclgraph 多 batch 重放验证脚本。"""
+
 import os
 import torch
 import torch.distributed as dist

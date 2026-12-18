@@ -1,3 +1,4 @@
+// Host 端 FRACTAL_NZ 权重离线预打包与参考分形矩阵乘接口
 #pragma once
 
 #include <cstdint>
@@ -5,8 +6,8 @@
 
 namespace ascend_gc_moe {
 
-// Reference INT8 C[M, N] += A[M, K] * B_nz^T[N, K] where B_nz is packed in FRACTAL_NZ:
-// [K/32, N/16, 16, 32] (available in all build modes including ASCENDC_CPU_DEBUG & HOST_NATIVE_SIM).
+// 参考分形 INT8 矩阵乘：计算 C[M, N] += A[M, K] * B_nz^T[N, K]，
+// 其中 B_fractal_nz 已按 FRACTAL_NZ 分形排布为 [K/32, N/16, 16, 32]（支持三态编译路径直接调用）。
 inline void RefMmadFractalNZInt8(int32_t* c_l0c, const int8_t* a_nd, const int8_t* b_fractal_nz,
                                  uint32_t m_hw, uint32_t n_tile, uint32_t k_tile,
                                  uint32_t a_stride_k, bool accumulate) {
@@ -34,9 +35,9 @@ inline void RefMmadFractalNZInt8(int32_t* c_l0c, const int8_t* a_nd, const int8_
     }
 }
 
-// Pack standard row-major INT8 weights [N, K] into tile-contiguous FRACTAL_NZ
-// [N / 32, K / 32, 2, 16, 32] so each N_tile=32 column slice across full K is contiguous.
-// Requires N % 32 == 0 and K % 32 == 0.
+// 将常规行主序（ND）INT8 权重 [E, N, K] 预打包为 Tile-Contiguous FRACTAL_NZ 格式
+// [E, N / 32, K / 32, 2, 16, 32]，使每个 N=32 列切片在完整 K 维度上连续存放。
+// 约束：rows_N % 32 == 0 且 cols_K % 32 == 0。
 void PrepackTileContiguousFractalNZ(
     const int8_t* src_nd,
     int8_t* dst_nz,
@@ -44,9 +45,9 @@ void PrepackTileContiguousFractalNZ(
     int32_t rows_N,
     int32_t cols_K);
 
-// Interleave Gate [0..I) and Up [I..2I) in 16-row fractal pairs and pack to
-// [E, I / 16, H / 32, 2, 16, 32], along with interleaved per-channel scales [E, 2 * I].
-// Requires I % 16 == 0 and H % 32 == 0.
+// 将 W1（[E, 2*I, H]，前半为 Gate 后半为 Up）按 16 行分形对交错重排为
+// [E, I / 16, H / 32, 2, 16, 32]，同时将通道量化系数重排为交错格式 [E, 2 * I]。
+// 约束：intermediate % 16 == 0 且 hidden % 32 == 0。
 void PrepackW1GateUpFractalNZ(
     const int8_t* w1_nd,
     const float* w1_scale_nd,

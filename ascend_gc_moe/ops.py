@@ -1,3 +1,5 @@
+"""Ascend-GC-MoE Python 用户态算子封装：对称堆分配、权重预打包、W8A8 前向执行与 FP32 参考实现。"""
+
 from __future__ import annotations
 
 import os
@@ -11,11 +13,14 @@ from .layout import AscendGCBufferLayout
 
 
 def _load_ext():
+    """延迟加载已编译的 ascend_gc_moe_ext C++/Pybind11 NPU 扩展库。"""
     import ascend_gc_moe_ext  # compiled C++ / Pybind11 NPU extension
     return ascend_gc_moe_ext
 
 
 class AscendGCSymmBuffer:
+    """持有底层 cann-shmem 对称内存句柄及对应张量布局的封装类。"""
+
     def __init__(self, ext_holder, layout: AscendGCBufferLayout) -> None:
         self._holder = ext_holder
         self.layout = layout
@@ -31,6 +36,7 @@ def get_symm_buffer_for_gc_moe(
     num_shared_experts: int = 0,
     comm_groups: Optional[int] = None,
 ) -> AscendGCSymmBuffer:
+    """跨 EP 通信域广播 UniqueId 并分配双缓冲 PGAS 对称显存工作区。"""
     ext = _load_ext()
     if comm_groups is None:
         comm_groups = int(os.environ.get("GC_MOE_ASCEND_COMM_GROUPS", "4"))
@@ -79,6 +85,7 @@ def transform_weights_for_gc_moe(
     l2_scale: torch.Tensor,
     target_device: Optional[torch.device] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """在 CPU 上将 W1/W2 预打包为分形交错 FRACTAL_NZ 格式，可选直接搬运到指定 NPU 设备。"""
     ext = _load_ext()
     w1_nz, w2_nz, w1_sc, w2_sc = ext.prepack_routed_weights(
         l1_weights_int8.cpu(),
@@ -111,6 +118,7 @@ def w8a8_gc_moe(
     shared_w2_scale: Optional[torch.Tensor] = None,
     use_aclgraph: bool = True,
 ) -> torch.Tensor:
+    """下发 W8A8 Green Context 融合 MoE 算子（Mode A 默认开启 aclgraph 图捕获重放）。"""
     ext = _load_ext()
     ext.launch_w8a8_gc_moe(
         symm_buf._holder,
@@ -146,7 +154,7 @@ def reference_w8a8_moe_forward(
     shared_w1_scale: Optional[torch.Tensor] = None,
     shared_w2_scale: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Pure-PyTorch FP32 reference forward for numerical accuracy checks."""
+    """纯 PyTorch FP32 数值精度参考前向（用于和 NPU 输出做余弦相似度与 RelL2 比对）。"""
     P, T, H = x_int8_all.shape
     k = topk_idx_all.shape[-1]
     I = w1_all_int8.shape[1] // 2

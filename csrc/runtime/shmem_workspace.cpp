@@ -1,3 +1,4 @@
+// cann-shmem 对称内存初始化、全对等直接映射表构建与跨运行态生命周期管理实现
 #include "shmem_workspace.h"
 
 #include <cstdlib>
@@ -80,6 +81,7 @@ ShmemWorkspace CreateShmemWorkspace(
     ws.peer_bases.resize(static_cast<size_t>(world_size), 0);
 
 #if defined(ASCEND_NPU)
+    // 获取 UniqueId 引导参数并完成对称堆分配与全对等地址解析
     if (unique_id_bytes.size() != sizeof(aclshmemx_uniqueid_t)) {
         throw std::runtime_error("Invalid aclshmemx_uniqueid_t byte length");
     }

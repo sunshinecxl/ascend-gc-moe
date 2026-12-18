@@ -6,7 +6,7 @@ ROOT = Path(__file__).resolve().parent
 
 
 def build_extensions():
-    # Allow pure-Python wheel installation on CPU machines; compile torch_npu extension when ASCEND_NPU=1
+    # 未设置 ASCEND_NPU=1 时仅安装纯 Python 包；设置后编译链接 torch_npu 与 cann-shmem 的 C++ 扩展
     if os.environ.get("ASCEND_NPU", "0") != "1":
         return []
 
@@ -14,7 +14,18 @@ def build_extensions():
     from torch.utils.cpp_extension import CppExtension
 
     ascend_home = os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest")
-    shmem_home = os.environ.get("SHMEM_HOME", "/usr/local/Ascend/cann-shmem")
+    shmem_candidates = [
+        os.environ.get("SHMEM_HOME", ""),
+        os.environ.get("ACLSHMEM_HOME_PATH", ""),
+        f"{ascend_home}/shmem",
+        "/usr/local/Ascend/cann-shmem",
+    ]
+    shmem_home = next((p for p in shmem_candidates if p and Path(p).exists()), "/usr/local/Ascend/cann-shmem")
+    shmem_lib_name = (
+        "aclshmem"
+        if any((Path(shmem_home) / d / "libaclshmem.so").exists() for d in ("lib", "lib64"))
+        else "shmem"
+    )
     torch_npu_dir = Path(torch_npu.__file__).resolve().parent
 
     return [
@@ -37,10 +48,11 @@ def build_extensions():
             library_dirs=[
                 f"{ascend_home}/lib64",
                 f"{shmem_home}/lib",
+                f"{shmem_home}/lib64",
                 str(torch_npu_dir / "lib"),
                 str(ROOT / "build_npu"),
             ],
-            libraries=["ascendcl", "runtime", "shmem", "gc_moe_kernels", "torch_npu"],
+            libraries=["ascendcl", "runtime", shmem_lib_name, "gc_moe_kernels", "torch_npu"],
             extra_compile_args=["-std=c++20", "-O3", "-DASCEND_NPU", "-DUSE_ACLSHMEM_DEVICE_API"],
         )
     ]

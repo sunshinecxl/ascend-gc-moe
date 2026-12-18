@@ -1,3 +1,5 @@
+"""Ascend-GC-MoE Python 接口导出包：提供对称显存管理、权重 NZ 预打包及 W8A8 Green Context 算子。"""
+
 from .layout import AscendGCBufferLayout, compute_ring_capacity
 from .ops import (
     get_symm_buffer_for_gc_moe,

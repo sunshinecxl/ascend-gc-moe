@@ -1,3 +1,4 @@
+// Stage-0 Green Context 硬件并存探针设备端核函数（独立编译单元供 bisheng/ascendc.cmake 编译）
 #define ASCENDC_KERNEL_SOURCE
 #include "../include/probe_common.h"
 #include "../include/gc_dcci_barrier.h"

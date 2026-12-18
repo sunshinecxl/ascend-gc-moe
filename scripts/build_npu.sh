@@ -1,18 +1,31 @@
 #!/usr/bin/env bash
+# 阶段三：昇腾 910C 上板编译（Stage-0 Green Context 探针 + torch_npu 扩展安装）
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ASCEND_ENV="${ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}/set_env.sh"
-if [[ -f "${ASCEND_ENV}" ]]; then
-  # shellcheck disable=SC1090
-  source "${ASCEND_ENV}"
-fi
+for env_file in \
+  "${ASCEND_HOME_PATH:-}/set_env.sh" \
+  "${ASCEND_HOME_PATH:-}/../set_env.sh" \
+  "/usr/local/Ascend/ascend-toolkit/set_env.sh" \
+  "/usr/local/Ascend/cann/set_env.sh" \
+  "${HOME}/Ascend/ascend-toolkit/set_env.sh"; do
+  if [[ -n "${env_file}" && -f "${env_file}" ]]; then
+    # shellcheck disable=SC1090
+    source "${env_file}"
+    break
+  fi
+done
 
 BUILD_DIR="${ROOT}/build_npu"
 mkdir -p "${BUILD_DIR}"
 cd "${BUILD_DIR}"
 
-cmake "${ROOT}" -DRUN_MODE=npu
+CMAKE_ARGS=(-DRUN_MODE=npu)
+if [[ -n "${SOC_VERSION:-}" ]]; then
+  CMAKE_ARGS+=(-DSOC_VERSION="${SOC_VERSION}")
+fi
+
+cmake "${ROOT}" "${CMAKE_ARGS[@]}"
 cmake --build . -j"$(nproc)"
 
 echo "=== [Step 1] Running Stage-0 Green Context Co-Residency Probe on Ascend 910C ==="

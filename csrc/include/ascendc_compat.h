@@ -1,18 +1,21 @@
+// Ascend C 三态兼容层：
+//   1) ASCEND_NPU（bisheng）与 ASCENDC_CPU_DEBUG（tikicpulib）：仅在 Kernel 编译单元引入真实 kernel_operator.h；
+//   2) HOST_NATIVE_SIM：零依赖 C++20 多线程达芬奇架构仿真器，严格校验片上 Buffer 预算与 1:2 核组同步。
 #pragma once
 
 #include "gc_common.h"
 
-#if (defined(ASCEND_NPU) && (defined(__AICORE__) || defined(ASCENDC_KERNEL_SOURCE))) || defined(ASCENDC_CPU_DEBUG)
+#if (defined(ASCEND_NPU) || defined(ASCENDC_CPU_DEBUG)) && (defined(__AICORE__) || defined(ASCENDC_KERNEL_SOURCE))
 
 #include "kernel_operator.h"
-#ifdef ASCENDC_CPU_DEBUG
-#include "tikicpulib.h"
+#ifndef KERNEL_TASK_TYPE_DEFAULT
+#define KERNEL_TASK_TYPE_DEFAULT(x)
 #endif
 #if defined(ASCEND_NPU) && defined(USE_ACLSHMEM_DEVICE_API)
 #include "shmem.h"
 #endif
 
-#else // HOST_NATIVE_SIM
+#else // HOST_NATIVE_SIM（或仅声明不引入设备头文件的 Host 仿真分支）
 
 #include <atomic>
 #include <cassert>
@@ -53,7 +56,11 @@ static constexpr int PIPE_M = 4;
 static constexpr int PIPE_V = 5;
 static constexpr int PIPE_FIX = 6;
 static constexpr int PIPE_S = 7;
+static constexpr int CFG_ROW_MAJOR = 0;
+static constexpr int CFG_NZ = 1;
 
+// 模拟达芬奇 1 AIC + 2 AIV（1:2）核组内部 CrossCoreSetFlag<0x2> / CrossCoreWaitFlag<0x2> 硬件事件信号量：
+// AIC SetFlag 同时唤醒组内 AIV0 与 AIV1；AIC WaitFlag 必须等待组内两个 AIV 都已触发 SetFlag。
 struct SimCoreGroupSync {
     std::mutex mtx[16];
     std::condition_variable cv[16];
@@ -133,9 +140,10 @@ inline void CrossCoreSetFlag(uint16_t flag_id) {
     }
 }
 
-template <int MODE>
+template <int MODE, int PIPE = PIPE_MTE2>
 inline void CrossCoreWaitFlag(uint16_t flag_id) {
     (void)MODE;
+    (void)PIPE;
     if (g_sim_ctx.group_sync) {
         g_sim_ctx.group_sync->WaitFlag(flag_id, g_sim_ctx.is_aic, g_sim_ctx.sub_block_idx);
     }
@@ -199,8 +207,8 @@ private:
     size_t bytes_ = 0;
 };
 
-// Enforces 910C hardware on-chip scratchpad capacity budgets per core:
-// L1 <= 512KB, L0A <= 64KB, L0B <= 64KB, L0C <= 128KB, UB <= 192KB.
+// 仿真态片上存储管理：在 InitBuffer 阶段强制校验是否超出 910C 硬件物理上限
+// （L1 <= 512KB，L0A <= 64KB，L0B <= 64KB，L0C <= 128KB，UB <= 192KB）。
 class TPipe {
 public:
     template <TPosition POS>
@@ -284,8 +292,8 @@ inline void DataCacheCleanAndInvalid(GlobalTensor<T> tensor) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
-// Compute INT8 C[M, N] += A[M, K] * B_nz^T[N, K] where B_nz is packed in FRACTAL_NZ:
-// [K/32, N/16, 16, 32] (rows of N in 16-row blocks, cols of K in 32-col blocks).
+// 仿真矩阵乘：计算 INT8 C[M, N] += A[M, K] * B_nz^T[N, K]，
+// 其中 B_fractal_nz 为分形排布 [K/32, N/16, 16, 32]（16 行 N 子块 × 32 列 K 子块）。
 inline void MmadFractalNZInt8(int32_t* c_l0c, const int8_t* a_nd, const int8_t* b_fractal_nz,
                               uint32_t m_hw, uint32_t n_tile, uint32_t k_tile,
                               uint32_t a_stride_k, bool accumulate) {

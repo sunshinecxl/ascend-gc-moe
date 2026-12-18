@@ -1,3 +1,5 @@
+// Host 端 FRACTAL_NZ 权重离线预打包实现（在模型加载期执行，推理零额外转置开销）
+
 #include "weight_prepack.h"
 
 #include <cassert>
@@ -57,13 +59,13 @@ void PrepackW1GateUpFractalNZ(
         float* exp_sc_dst = w1_scale_interleaved + static_cast<size_t>(e) * (2 * intermediate);
 
         for (int32_t np = 0; np < n_pairs; ++np) {
-            // Interleave scale: 16 Gate scales followed by 16 Up scales
+            // 交错重排量化缩放系数：每 32 个 float 前 16 个为 Gate scale，后 16 个为 Up scale
             for (int32_t r = 0; r < 16; ++r) {
                 exp_sc_dst[np * 32 + r] = exp_sc[np * 16 + r];
                 exp_sc_dst[np * 32 + 16 + r] = exp_sc[intermediate + np * 16 + r];
             }
 
-            // Pack Gate 16x32 then Up 16x32 per K32 block
+            // 按每 K=32 块连续存放 16x32 Gate 分形与 16x32 Up 分形（合计 1024B/KB）
             for (int32_t kb = 0; kb < k_blocks; ++kb) {
                 int32_t col_base = kb * 32;
                 size_t gate_dst_off = ((static_cast<size_t>(np) * k_blocks + kb) * 2 + 0) * 16 * 32;

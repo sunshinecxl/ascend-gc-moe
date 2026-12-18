@@ -1,3 +1,4 @@
+// Role 2 计算分区的独立 MIX 核函数入口（Mode A 专用，blockDim = comp_groups，每组 1 AIC + 2 AIV）
 #define ASCENDC_KERNEL_SOURCE
 #include "role2_compute_impl.h"
 

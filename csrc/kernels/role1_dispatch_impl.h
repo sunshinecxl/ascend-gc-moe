@@ -1,3 +1,4 @@
+// Role 1（Pull Dispatch）：通信分区核设备端核心实现（AIV_ONLY）
 #pragma once
 
 #include "../include/gc_dcci_barrier.h"
@@ -16,7 +17,7 @@ public:
         comm_id_ = comm_id;
         num_comm_aivs_ = num_comm_aivs;
 
-        // UB budget: 32KB x_staging + 16KB scratch counts/offsets = 48KB << 192KB limit
+        // UB 预算检查：32KB x_staging + 16KB 路由计数/前缀和 = 48KB（远小于单核 192KB UB 上限）
         pipe_.InitBuffer(ub_x_buf_, 32 * 1024);
         pipe_.InitBuffer(ub_scratch_buf_, 16 * 1024);
     }
@@ -39,14 +40,16 @@ public:
         auto x_ub = ub_x_buf_.Get<int8_t>();
         auto scratch_i32 = ub_scratch_buf_.Get<int32_t>();
 
-        // 1. Local route counting & outgoing metadata packing (core 0 of comm partition)
+        // 步骤 1：本地路由计数与出站元数据打包（仅由通信分区 comm_id == 0 汇总）
         if (comm_id_ == 0) {
             __gm__ const int32_t* topk_idx = reinterpret_cast<__gm__ const int32_t*>(symm_base_ + tiling_.off_topk_idx);
             __gm__ const float* topk_w = reinterpret_cast<__gm__ const float*>(symm_base_ + tiling_.off_topk_weights);
             __gm__ RoutedTokenMeta* out_meta = reinterpret_cast<__gm__ RoutedTokenMeta*>(symm_base_ + tiling_.off_outgoing_meta[parity]);
 
-            // Layout inside 16KB scratch_i32 (4096 int32s):
-            // [0..511]: counts, [512..1023]: offsets, [1024..1535]: cursors
+            // 16KB scratch_i32（4096 个 int32）内存分段布局：
+            //   [0..511]     : 各专家局部路由计数 counts
+            //   [512..1023]  : 各专家前缀起始偏移 offsets
+            //   [1024..1535] : 写入游标 cursors
             for (uint32_t e = 0; e < E; ++e) {
                 scratch_i32.SetValue(e, 0);
             }
@@ -80,7 +83,7 @@ public:
             }
             AscendC::PipeBarrier<AscendC::PIPE_MTE3>();
 
-            // Publish (src_offset << 32 | count) to each target Die's double-buffered recv matrix
+            // 向各目标 Die 的双缓冲接收矩阵写回 (src_offset << 32 | count)
             for (uint32_t e = 0; e < E; ++e) {
                 uint32_t dst_pe = e / e_local;
                 uint32_t loc_e = e % e_local;
@@ -99,7 +102,7 @@ public:
             }
         }
 
-        // 2. Two-phase Tag-1 cross-Die barrier with cycle timeout
+        // 步骤 2：两阶段 Tag-1 跨 Die 软栅栏（等待所有 Rank 完成接收矩阵发布，带周期超时保护）
         bool ok = Tag1CrossDieBarrier(
             symm_base_, my_pe, P, comm_id_, num_comm_aivs_, epoch, tiling_.timeout_cycles);
         if (!ok) {
@@ -109,7 +112,7 @@ public:
             return;
         }
 
-        // 3. Build logical block descriptors on local rank (comm_id == 0)
+        // 步骤 3：在本地构建逻辑计算块描述符队列（comm_id == 0 生成后唤醒 Role 2）
         __gm__ LogicalBlockDesc* descs = reinterpret_cast<__gm__ LogicalBlockDesc*>(symm_base_ + tiling_.off_logical_descs);
         if (comm_id_ == 0) {
             uint32_t n_blocks = 0;
@@ -133,7 +136,7 @@ public:
             GcStoreSignal(&hdr->total_logical_blocks, (epoch << 32) | static_cast<int64_t>(n_blocks));
         }
 
-        // 4. Local barrier so all comm AIVs see logical_descs & total_logical_blocks
+        // 步骤 4：局部软栅栏同步通信分区全体 AIV，确保均已看到最新 logical_descs 与 total_logical_blocks
         PartitionSoftBarrier(hdr->dispatch_soft_bar, comm_id_, num_comm_aivs_, epoch * 2 + 1);
 
         const uint32_t n_blocks = static_cast<uint32_t>(GcLoadSignal(&hdr->total_logical_blocks) & 0xFFFFFFFFLL);
@@ -142,10 +145,10 @@ public:
         __gm__ RoutedTokenMeta* ring_meta = reinterpret_cast<__gm__ RoutedTokenMeta*>(symm_base_ + tiling_.off_ring_meta);
 
         const bool p_is_pow2 = (P & (P - 1u)) == 0u;
-        const uint32_t ub_max_rows = (32u * 1024u) / H; // Safe chunk rows fitting in 32KB UB
+        const uint32_t ub_max_rows = (32u * 1024u) / H; // 计算 32KB UB 单次可安全暂存的最大行数
         const uint32_t chunk_rows = ub_max_rows > 0 ? ub_max_rows : 1u;
 
-        // 5. All comm AIVs pull assigned logical blocks into Token Ring and release per-block l1_full_count
+        // 步骤 5：全体通信 AIV 按 stride 认领逻辑块，从远端拉取 Token 到有界 Token Ring 并释放 l1_full_count
         for (uint32_t logical_idx = comm_id_; logical_idx < n_blocks; logical_idx += num_comm_aivs_) {
             uint32_t ring_slot = logical_idx % ring_cap;
             uint32_t ring_gen = logical_idx / ring_cap;
@@ -168,7 +171,7 @@ public:
             __gm__ float* dst_sc_block = ring_scale + ring_row_base;
             __gm__ RoutedTokenMeta* dst_meta_block = ring_meta + ring_row_base;
 
-            // Walk peer counts in sibling-Die-first affinity order (my_pe ^ step)
+            // 按同卡双 Die 优先亲和顺序（my_pe ^ step）依次扫描对等节点写入槽位
             uint32_t cum = 0;
             uint32_t written = 0;
             for (uint32_t step = 0; step < P && written < valid_m; ++step) {
@@ -202,7 +205,7 @@ public:
                             dst_meta_block[dst_r] = m;
                             dst_sc_block[dst_r] = peer_sc[m.src_token];
 
-                            // Pull H bytes of INT8 activation via UB staging
+                            // 经本地 UB 暂存行拉取 H 字节 INT8 激活到 Token Ring
                             GcCopyGmToUb(x_ub, peer_x + static_cast<uint64_t>(m.src_token) * H, H);
                             GcCopyUbToGm(dst_x_block + static_cast<uint64_t>(dst_r) * H, x_ub, H);
                         }
@@ -213,7 +216,7 @@ public:
                 cum = range_end;
             }
 
-            // Zero-pad alignment rows [valid_m .. m_hw - 1] for Cube 16-row tile safety
+            // 对 [valid_m .. m_hw - 1] 行补零对齐至 16 的倍数，保障 Cube 16 行分形计算安全
             for (uint32_t pad_r = valid_m; pad_r < m_hw; ++pad_r) {
                 dst_sc_block[pad_r] = 0.0f;
                 dst_meta_block[pad_r].src_pe = -1;

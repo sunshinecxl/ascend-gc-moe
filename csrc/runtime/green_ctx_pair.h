@@ -1,3 +1,4 @@
+// 昇腾 910C Green Context 等价资源分区、Fork-Join 流图管理与本地仿真执行器接口
 #pragma once
 
 #include "../include/ascendc_compat.h"
@@ -14,8 +15,8 @@
 namespace ascend_gc_moe {
 
 enum class ExecPartitionMode : uint8_t {
-    ModeA_DualStream = 0, // Runtime aclrtSetStreamResLimit + Fork-Join aclgraph (primary)
-    ModeB_SpatialRoot = 1 // Single-Root Core-Group Spatial Split fallback
+    ModeA_DualStream = 0, // 主方案：运行时 aclrtSetStreamResLimit + Fork-Join aclgraph 双流并存
+    ModeB_SpatialRoot = 1 // 回退方案：单根 Kernel 核组空间切分（1 Block = 1 物理核组）
 };
 
 struct LaunchRoleArgs {
@@ -36,6 +37,7 @@ ExecPartitionMode GetConfiguredPartitionMode();
 
 #if defined(ASCEND_NPU)
 
+// RAII 作用域流资源绑定守卫（确保 Host 下发线程安全切换到目标分区的物理核配额视图）
 class ScopedStreamResGuard {
 public:
     explicit ScopedStreamResGuard(aclrtStream stream) : stream_(stream) {
@@ -88,6 +90,7 @@ struct GraphCacheKeyHash {
     }
 };
 
+// 管理单 Die 上的 Green Context 等价通信流（Stream A）与计算流（Stream B）及 aclgraph 缓存
 class AscendGreenContextPair {
 public:
     aclrtStream comm_stream = nullptr;
@@ -115,8 +118,8 @@ private:
 
 #elif defined(HOST_NATIVE_SIM)
 
-// Multi-threaded C++20 Green-Context Executor simulating concurrent Stream A (8 AIV)
-// and Stream B (20 AIC + 40 AIV) on disjoint OS threads with per-group hardware flags.
+// C++20 多线程 Green-Context 仿真执行器：在独立 OS 线程上并发模拟
+// Stream A（8 AIV）与 Stream B（20 个 1 AIC + 2 AIV 核组）并支持多 Rank 全对称运行。
 class SimGreenContextExecutor {
 public:
     static void ExecuteSingleRank(const LaunchRoleArgs& args, ExecPartitionMode mode);

@@ -2,8 +2,11 @@
 
 #include "ascendc_compat.h"
 
+// Ascend 910C DCCI（Scalar DCache 刷回与失效）、局部软栅栏与 PGAS 跨 Die 访问原语
+
 namespace ascend_gc_moe {
 
+// 空转自旋让步：仿真态让出 OS 线程，NPU 态执行短空循环以降低总线争用
 __aicore__ inline void GcSpinPause() {
 #if defined(HOST_NATIVE_SIM)
     std::this_thread::yield();
@@ -12,6 +15,7 @@ __aicore__ inline void GcSpinPause() {
 #endif
 }
 
+// 单缓存行刷回与失效（写后必须 Clean，保证 MTE / 其他核 / 远端 Die 可见）
 __aicore__ inline void GcDcciClean(__gm__ CachelineSignal* sig) {
 #if defined(HOST_NATIVE_SIM)
     (void)sig;
@@ -25,6 +29,7 @@ __aicore__ inline void GcDcciClean(__gm__ CachelineSignal* sig) {
 #endif
 }
 
+// 单缓存行失效（读前必须 Invalid Scalar DCache，强制从 GM 拉取最新值）
 __aicore__ inline void GcDcciInvalid(const __gm__ CachelineSignal* sig) {
 #if defined(HOST_NATIVE_SIM)
     (void)sig;
@@ -38,6 +43,7 @@ __aicore__ inline void GcDcciInvalid(const __gm__ CachelineSignal* sig) {
 #endif
 }
 
+// 全量 Scalar DCache 刷回（仅在 Token Ring 块写入完毕等低频边界调用）
 __aicore__ inline void GcFlushScalarCache() {
 #if defined(HOST_NATIVE_SIM)
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -67,20 +73,8 @@ __aicore__ inline int64_t GcLoadSignal(const __gm__ CachelineSignal* sig) {
 #endif
 }
 
-__aicore__ inline __gm__ AscendSymmHeader* GetLocalHeader(GM_ADDR symm_base) {
-    return reinterpret_cast<__gm__ AscendSymmHeader*>(symm_base);
-}
-
-__aicore__ inline GM_ADDR GetPeerBase(__gm__ const AscendSymmHeader* local_hdr, uint32_t pe) {
-    return reinterpret_cast<GM_ADDR>(static_cast<uintptr_t>(local_hdr->peer_bases[pe]));
-}
-
-__aicore__ inline __gm__ AscendSymmHeader* GetPeerHeader(__gm__ const AscendSymmHeader* local_hdr, uint32_t pe) {
-    return reinterpret_cast<__gm__ AscendSymmHeader*>(GetPeerBase(local_hdr, pe));
-}
-
-// Local-only soft barrier across [0, num_cores - 1] using 64B-isolated CachelineSignal slots.
-// Replaces global hardware SyncAll<true>() so concurrent streams never contend on FFTS registers.
+// 分区内部局部软栅栏：基于 64B 独立槽位实现 [0, num_cores - 1] 同步，
+// 避免调用全局硬件 SyncAll<true>() 导致双流并行时争用 FFTS 寄存器。
 __aicore__ inline void PartitionSoftBarrier(
     __gm__ CachelineSignal* bar_slots,
     uint32_t core_id,
@@ -102,9 +96,9 @@ __aicore__ inline void PartitionSoftBarrier(
     }
 }
 
-// Two-phase persistent Tag-1 cross-Die NVLink/HCCS-equivalent barrier with cycle timeout.
-// Phase 1: comm core 0 notifies all peers (and self) via tag1_arrived[my_pe] = epoch.
-// Phase 2: comm core 0 waits for tag1_arrived[0..P-1] >= epoch, then PartitionSoftBarrier releases comm cores.
+// 两阶段持久化 Tag-1 跨 Die 软栅栏（对标 NVLink/HCCS 跨卡同步，带时钟周期超时保护）：
+// 阶段 1：PartitionSoftBarrier 确保所有通信 AIV 完成 outgoing 元数据与接收计数写入；
+// 阶段 2：comm_id == 0 向全体对等 Die 发送 epoch 到达信号并等待全员到达后，广播释放本分区通信核。
 __aicore__ inline bool Tag1CrossDieBarrier(
     GM_ADDR local_symm_base,
     uint32_t my_pe,
@@ -179,6 +173,7 @@ __aicore__ inline void GcCopyUbToGm(
 #endif
 }
 
+// 从对称堆对等 Die 拉取数据至本核 UB（单机 910C 域内直接通过 Peer 映射基址发起 MTE2 搬运）
 template <typename T>
 __aicore__ inline void GcRemotePullToUb(
     AscendC::LocalTensor<T> dst_ub,
@@ -191,6 +186,7 @@ __aicore__ inline void GcRemotePullToUb(
     GcCopyGmToUb(dst_ub, src_ptr, count);
 }
 
+// Direct Partial Scatter：将本地 UB 结果直接写往目标 Die 对称堆（NPU 开启 USE_ACLSHMEM_DEVICE_API 时走 aclshmem_putmem_nbi）
 template <typename T>
 __aicore__ inline void GcRemoteScatterFromUb(
     __gm__ const AscendSymmHeader* local_hdr,

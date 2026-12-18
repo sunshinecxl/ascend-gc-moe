@@ -1,3 +1,4 @@
+// Role 1 通信分区的独立 AIV 核函数入口（Mode A 专用，blockDim = comm_aivs）
 #define ASCENDC_KERNEL_SOURCE
 #include "role1_dispatch_impl.h"
 

@@ -1,3 +1,4 @@
+// 昇腾 910C Green Context 双流分区管理、aclgraph 图捕获重放与多线程仿真执行器实现
 #include "green_ctx_pair.h"
 
 #include <cstdlib>
@@ -68,7 +69,7 @@ void AscendGreenContextPair::Init(int32_t device_id, uint32_t requested_comm_gro
         throw std::runtime_error("Invalid requested_comm_groups for even core-group split");
     }
 
-    // Even core-group alignment rule: keep intact (1 AIC + 2 AIV) compute groups
+    // 偶核组对齐切分规则：保证计算分区持有完整的 (1 AIC + 2 AIV) 核组以保持 CrossCoreSetFlag<0x2> 有效
     g_comm = requested_comm_groups;
     uint32_t g_comp = total_aic - g_comm;
     comm_aivs = 2u * g_comm;
@@ -90,7 +91,7 @@ void AscendGreenContextPair::Init(int32_t device_id, uint32_t requested_comm_gro
     CheckAcl(aclrtSetStreamResLimit(comp_stream, ACL_RT_DEV_RES_VECTOR_CORE, comp_aivs),
              "Set comp_stream VECTOR limit failed");
 
-    // Read-back verification (analogous to cuGreenCtxGetDevResource check)
+    // 回读核资源配额校验证实隔离已生效（对标 CUDA cuGreenCtxGetDevResource 校验）
     uint32_t act_comm_aiv = 0, act_comp_aic = 0, act_comp_aiv = 0;
     CheckAcl(aclrtGetStreamResLimit(comm_stream, ACL_RT_DEV_RES_VECTOR_CORE, &act_comm_aiv),
              "Readback comm_stream VECTOR failed");
@@ -128,11 +129,12 @@ void AscendGreenContextPair::Destroy() {
 
 void AscendGreenContextPair::LaunchEager(const LaunchRoleArgs& args, ExecPartitionMode mode, aclrtStream root_stream) {
     if (mode == ExecPartitionMode::ModeA_DualStream) {
-        // Fork from root_stream -> comm_stream
+        // 从调用方 root_stream 分叉同步到通信流 comm_stream
         CheckAcl(aclrtRecordEvent(ev_fork, root_stream), "Record ev_fork failed");
         CheckAcl(aclrtStreamWaitEvent(comm_stream, ev_fork), "Wait ev_fork failed");
 
-        // Strict launch order rule: enqueue bounded Role 1 on comm_stream BEFORE polling Role 2 on comp_stream
+        // 严格入队序约束：必须先将有界任务 Role 1 排入 comm_stream，再将轮询任务 Role 2 排入 comp_stream，
+        // 避免 Role 2 抢先占满 FFTS 调度队列导致 Role 1 无法启动而死锁。
         {
             ScopedStreamResGuard guard(comm_stream);
             aclrtlaunch_role1_dispatch_kernel(comm_aivs, comm_stream, args.symm_base, args.tiling);
@@ -148,7 +150,7 @@ void AscendGreenContextPair::LaunchEager(const LaunchRoleArgs& args, ExecPartiti
                 args.tiling);
         }
 
-        // Join Role 1 and Role 2 on root_stream -> Role 3
+        // 在 root_stream 上汇合 Role 1 与 Role 2，随后下发 Role 3 收尾与 Combine 归约
         CheckAcl(aclrtStreamWaitEvent(root_stream, ev_disp_done), "Wait ev_disp_done failed");
         if (root_stream != comp_stream) {
             CheckAcl(aclrtRecordEvent(ev_fork, comp_stream), "Record comp done failed");
@@ -160,7 +162,7 @@ void AscendGreenContextPair::LaunchEager(const LaunchRoleArgs& args, ExecPartiti
                                              args.symm_base, args.y_out_bf16, args.tiling);
         }
     } else {
-        // Mode B: Single-Root Core-Group Spatial Split on root_stream
+        // Mode B：单根空间切分保底路径，在 root_stream 上顺序下发混合核组算子与 Role 3
         uint32_t total_groups = g_comm + comp_aics;
         aclrtlaunch_role12_spatial_kernel(
             total_groups, root_stream, args.symm_base,
@@ -211,12 +213,12 @@ static void RunRankInThread(const LaunchRoleArgs& args, ExecPartitionMode mode) 
     const uint32_t finalize_aivs = args.tiling.finalize_aivs;
 
     if (mode == ExecPartitionMode::ModeA_DualStream) {
-        // Concurrent Stream A (comm AIV threads) + Stream B (comp_groups * [1 AIC + 2 AIV] threads)
+        // 并发模拟：Stream A 通信线程组（comm AIV）与 Stream B 计算核组线程（comp_groups * [1 AIC + 2 AIV]）
         std::vector<AscendC::SimCoreGroupSync> syncs(comp_groups);
         std::vector<std::thread> roots;
         roots.reserve(comm_aivs + comp_groups * 3u);
 
-        // Enqueue Stream A: Role 1 threads
+        // 入队 Stream A：Role 1 通信线程
         for (uint32_t cid = 0; cid < comm_aivs; ++cid) {
             roots.emplace_back([&, cid]() {
                 AscendC::g_sim_ctx.block_idx = cid;
@@ -230,7 +232,7 @@ static void RunRankInThread(const LaunchRoleArgs& args, ExecPartitionMode mode) 
             });
         }
 
-        // Enqueue Stream B: Role 2 threads (1 AIC + 2 AIV per compute group)
+        // 入队 Stream B：Role 2 计算核组线程（每组 1 个 AIC + 2 个 AIV 绑定同一 SimCoreGroupSync）
         for (uint32_t g = 0; g < comp_groups; ++g) {
             roots.emplace_back([&, g]() {
                 AscendC::g_sim_ctx.block_idx = g;
@@ -266,7 +268,7 @@ static void RunRankInThread(const LaunchRoleArgs& args, ExecPartitionMode mode) 
 
         for (auto& th : roots) th.join();
     } else {
-        // Mode B: Single-Root Core-Group Spatial Split across (g_comm + comp_groups) physical groups
+        // Mode B：单根核组空间切分（共 g_comm + comp_groups 个物理核组，前 g_comm 组仅双 AIV 工作）
         const uint32_t g_comm = comm_aivs / 2u;
         const uint32_t total_groups = g_comm + comp_groups;
         std::vector<AscendC::SimCoreGroupSync> syncs(total_groups);
@@ -313,7 +315,7 @@ static void RunRankInThread(const LaunchRoleArgs& args, ExecPartitionMode mode) 
         for (auto& th : threads) th.join();
     }
 
-    // Join node: Role 3 Finalize / Combine
+    // Join 汇聚节点：全核启动 Role 3 收尾与 Combine 归约线程
     std::vector<std::thread> fin_threads;
     fin_threads.reserve(finalize_aivs);
     for (uint32_t cid = 0; cid < finalize_aivs; ++cid) {

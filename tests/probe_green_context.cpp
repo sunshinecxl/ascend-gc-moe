@@ -1,8 +1,26 @@
+// Stage-0 Green Context 物理核资源隔离与并存度（OverlapRatio > 85%）硬件探针 Host 测试驱动
+#if defined(ASCENDC_CPU_DEBUG)
+#include "tikicpulib.h"
 #include "../csrc/include/probe_common.h"
-#if !defined(ASCEND_NPU)
+extern "C" __global__ __aicore__ void probe_comm_kernel(GM_ADDR ws_addr, uint32_t comm_aivs, uint64_t work_cycles);
+extern "C" __global__ __aicore__ void probe_comp_kernel(GM_ADDR ws_addr, uint32_t comp_groups, uint64_t work_cycles);
+namespace {
+inline void SetCpuKernelModeAiv() {
+    using namespace AscendC;
+    SetKernelMode(KernelMode::AIV_MODE);
+}
+inline void SetCpuKernelModeMix() {
+    using namespace AscendC;
+    SetKernelMode(KernelMode::MIX_MODE);
+}
+} // namespace
+#elif defined(HOST_NATIVE_SIM)
+#include "../csrc/include/probe_common.h"
 #include "../csrc/include/ascendc_compat.h"
 extern "C" __global__ __aicore__ void probe_comm_kernel(GM_ADDR ws_addr, uint32_t comm_aivs, uint64_t work_cycles);
 extern "C" __global__ __aicore__ void probe_comp_kernel(GM_ADDR ws_addr, uint32_t comp_groups, uint64_t work_cycles);
+#else
+#include "../csrc/include/probe_common.h"
 #endif
 
 #include <algorithm>
@@ -85,12 +103,12 @@ int main() {
     return (ratio > 0.85) ? 0 : 1;
 
 #elif defined(ASCENDC_CPU_DEBUG)
-    // Official CANN CPU Twin-Debug: verifies kernel logic and DCCI barriers via tikicpulib
+    // CANN 官方 CPU 孪生调试：通过 tikicpulib 验证探针核函数与 DCCI 软栅栏逻辑
     ProbeWorkspace* ws = static_cast<ProbeWorkspace*>(AscendC::GmAlloc(sizeof(ProbeWorkspace)));
     std::memset(ws, 0, sizeof(ProbeWorkspace));
-    AscendC::SetKernelMode(AscendC::KernelMode::AIV_MODE);
+    SetCpuKernelModeAiv();
     ICPU_RUN_KF(probe_comm_kernel, comm_aivs, reinterpret_cast<GM_ADDR>(ws), comm_aivs, 10000ULL);
-    AscendC::SetKernelMode(AscendC::KernelMode::MIX_MODE);
+    SetCpuKernelModeMix();
     ICPU_RUN_KF(probe_comp_kernel, comp_groups, reinterpret_cast<GM_ADDR>(ws), comp_groups, 10000ULL);
     AscendC::GmFree(ws);
     std::cout << "[Stage-0 Probe] CANN CPU Twin-Debug execution passed.\n";

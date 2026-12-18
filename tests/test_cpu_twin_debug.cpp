@@ -1,11 +1,32 @@
+// Ascend-GC-MoE 四阶段全链路集成测试（支持 HOST_NATIVE_SIM 16-Die 并发与 CANN tikicpulib CPU 孪生调试）：
+//   Test 1: W1 Gate/Up 16 行交错 FRACTAL_NZ 打包与分形矩阵乘一致性校验
+//   Test 2: Mode A（双流 Green Context）与 Mode B（单根空间切分）逐比特一致与数值精度校验
+//   Test 3: 极小 Token Ring（ring_capacity=4）高频回绕反压并发校验
+//   Test 4: 零 Host 重置连续 10 轮 Parity 翻转重放（含空 Rank、极度偏斜、Shared Expert 及确定性复现）
+#if defined(ASCENDC_CPU_DEBUG)
+#include "tikicpulib.h"
+#endif
 #include "../csrc/include/gc_common.h"
-#include "../csrc/include/gc_dcci_barrier.h"
 #include "../csrc/kernels/weight_prepack.h"
 #include "../csrc/runtime/green_ctx_pair.h"
 #include "../csrc/runtime/shmem_workspace.h"
 
+// Ascend-GC-MoE 四阶段全链路集成测试（支持 HOST_NATIVE_SIM 16-Die 并发与 CANN tikicpulib CPU 孪生调试）：
+//   Test 1: W1 Gate/Up 16 行交错 FRACTAL_NZ 打包与分形矩阵乘一致性校验
+//   Test 2: Mode A（双流 Green Context）与 Mode B（单根空间切分）逐比特一致与数值精度校验
+//   Test 3: 极小 Token Ring（ring_capacity=4）高频回绕反压并发校验
+//   Test 4: 零 Host 重置连续 10 轮 Parity 翻转重放（含空 Rank、极度偏斜、Shared Expert 及确定性复现）
 #if defined(ASCENDC_CPU_DEBUG)
-#include "tikicpulib.h"
+namespace {
+inline void SetCpuKernelModeAiv() {
+    using namespace AscendC;
+    SetKernelMode(KernelMode::AIV_MODE);
+}
+inline void SetCpuKernelModeMix() {
+    using namespace AscendC;
+    SetKernelMode(KernelMode::MIX_MODE);
+}
+} // namespace
 extern "C" __global__ __aicore__ void role1_dispatch_kernel(
     GM_ADDR symm_base, ascend_gc_moe::AscendGCMoeTiling tiling);
 extern "C" __global__ __aicore__ void role2_compute_kernel(
@@ -158,6 +179,11 @@ struct MultiRankHarness {
 
     std::vector<std::vector<uint16_t>> y_out;
 
+// Ascend-GC-MoE 四阶段全链路集成测试（支持 HOST_NATIVE_SIM 16-Die 并发与 CANN tikicpulib CPU 孪生调试）：
+//   Test 1: W1 Gate/Up 16 行交错 FRACTAL_NZ 打包与分形矩阵乘一致性校验
+//   Test 2: Mode A（双流 Green Context）与 Mode B（单根空间切分）逐比特一致与数值精度校验
+//   Test 3: 极小 Token Ring（ring_capacity=4）高频回绕反压并发校验
+//   Test 4: 零 Host 重置连续 10 轮 Parity 翻转重放（含空 Rank、极度偏斜、Shared Expert 及确定性复现）
 #if defined(ASCENDC_CPU_DEBUG)
     // Shared GM buffers for tikicpulib multi-process core twin-debug
     std::vector<GM_ADDR> w1_nz_gm, w2_nz_gm, w1_sc_gm, w2_sc_gm, y_out_gm;
@@ -237,6 +263,11 @@ struct MultiRankHarness {
                                            1, static_cast<int32_t>(H), static_cast<int32_t>(I));
         }
         y_out.resize(P);
+// Ascend-GC-MoE 四阶段全链路集成测试（支持 HOST_NATIVE_SIM 16-Die 并发与 CANN tikicpulib CPU 孪生调试）：
+//   Test 1: W1 Gate/Up 16 行交错 FRACTAL_NZ 打包与分形矩阵乘一致性校验
+//   Test 2: Mode A（双流 Green Context）与 Mode B（单根空间切分）逐比特一致与数值精度校验
+//   Test 3: 极小 Token Ring（ring_capacity=4）高频回绕反压并发校验
+//   Test 4: 零 Host 重置连续 10 轮 Parity 翻转重放（含空 Rank、极度偏斜、Shared Expert 及确定性复现）
 #if defined(ASCENDC_CPU_DEBUG)
         auto gm_dup = [](const void* src, size_t bytes) -> GM_ADDR {
             if (bytes == 0) return nullptr;
@@ -267,6 +298,11 @@ struct MultiRankHarness {
     }
 
     ~MultiRankHarness() {
+// Ascend-GC-MoE 四阶段全链路集成测试（支持 HOST_NATIVE_SIM 16-Die 并发与 CANN tikicpulib CPU 孪生调试）：
+//   Test 1: W1 Gate/Up 16 行交错 FRACTAL_NZ 打包与分形矩阵乘一致性校验
+//   Test 2: Mode A（双流 Green Context）与 Mode B（单根空间切分）逐比特一致与数值精度校验
+//   Test 3: 极小 Token Ring（ring_capacity=4）高频回绕反压并发校验
+//   Test 4: 零 Host 重置连续 10 轮 Parity 翻转重放（含空 Rank、极度偏斜、Shared Expert 及确定性复现）
 #if defined(ASCENDC_CPU_DEBUG)
         auto gm_free_safe = [](GM_ADDR& p) {
             if (p != nullptr) {
@@ -307,6 +343,11 @@ struct MultiRankHarness {
             y_out[r].assign(static_cast<size_t>(T) * H, 0);
 
             args[r].symm_base = base;
+// Ascend-GC-MoE 四阶段全链路集成测试（支持 HOST_NATIVE_SIM 16-Die 并发与 CANN tikicpulib CPU 孪生调试）：
+//   Test 1: W1 Gate/Up 16 行交错 FRACTAL_NZ 打包与分形矩阵乘一致性校验
+//   Test 2: Mode A（双流 Green Context）与 Mode B（单根空间切分）逐比特一致与数值精度校验
+//   Test 3: 极小 Token Ring（ring_capacity=4）高频回绕反压并发校验
+//   Test 4: 零 Host 重置连续 10 轮 Parity 翻转重放（含空 Rank、极度偏斜、Shared Expert 及确定性复现）
 #if defined(ASCENDC_CPU_DEBUG)
             if (T > 0) {
                 std::memset(y_out_gm[r], 0, static_cast<size_t>(T) * H * sizeof(uint16_t));
@@ -347,11 +388,11 @@ struct MultiRankHarness {
 #elif defined(ASCENDC_CPU_DEBUG)
         if (mode == ExecPartitionMode::ModeA_DualStream) {
             for (uint32_t r = 0; r < P; ++r) {
-                AscendC::SetKernelMode(AscendC::KernelMode::AIV_MODE);
+                SetCpuKernelModeAiv();
                 ICPU_RUN_KF(role1_dispatch_kernel, args[r].tiling.comm_aivs, args[r].symm_base, args[r].tiling);
             }
             for (uint32_t r = 0; r < P; ++r) {
-                AscendC::SetKernelMode(AscendC::KernelMode::MIX_MODE);
+                SetCpuKernelModeMix();
                 ICPU_RUN_KF(role2_compute_kernel, args[r].tiling.comp_groups, args[r].symm_base,
                             args[r].w1_routed_nz, args[r].w2_routed_nz,
                             args[r].w1_routed_scale, args[r].w2_routed_scale,
@@ -361,7 +402,7 @@ struct MultiRankHarness {
         } else {
             for (uint32_t r = 0; r < P; ++r) {
                 uint32_t total_groups = args[r].tiling.comm_aivs / 2u + args[r].tiling.comp_groups;
-                AscendC::SetKernelMode(AscendC::KernelMode::MIX_MODE);
+                SetCpuKernelModeMix();
                 ICPU_RUN_KF(role12_spatial_kernel, total_groups, args[r].symm_base,
                             args[r].w1_routed_nz, args[r].w2_routed_nz,
                             args[r].w1_routed_scale, args[r].w2_routed_scale,
@@ -370,7 +411,7 @@ struct MultiRankHarness {
             }
         }
         for (uint32_t r = 0; r < P; ++r) {
-            AscendC::SetKernelMode(AscendC::KernelMode::AIV_MODE);
+            SetCpuKernelModeAiv();
             ICPU_RUN_KF(role3_finalize_kernel, args[r].tiling.finalize_aivs,
                         args[r].symm_base, args[r].y_out_bf16, args[r].tiling);
             uint32_t T = args[r].tiling.tokens_this_rank;
@@ -458,9 +499,14 @@ int main() {
     }
 
     // =========================================================================
-    // Test 2: Mode A (Dual-Stream Green Context) vs Mode B (Spatial Root) + Accuracy
+    // Test 2：Mode A（双流）与 Mode B（单根空间切分）逐比特一致性及精度校验
     // =========================================================================
     {
+// Ascend-GC-MoE 四阶段全链路集成测试（支持 HOST_NATIVE_SIM 16-Die 并发与 CANN tikicpulib CPU 孪生调试）：
+//   Test 1: W1 Gate/Up 16 行交错 FRACTAL_NZ 打包与分形矩阵乘一致性校验
+//   Test 2: Mode A（双流 Green Context）与 Mode B（单根空间切分）逐比特一致与数值精度校验
+//   Test 3: 极小 Token Ring（ring_capacity=4）高频回绕反压并发校验
+//   Test 4: 零 Host 重置连续 10 轮 Parity 翻转重放（含空 Rank、极度偏斜、Shared Expert 及确定性复现）
 #if defined(ASCENDC_CPU_DEBUG)
         const uint32_t P = 1, E = 4, H = 64, I = 32, k = 2, cap = 32, bm = 16, rcap = 16;
         const std::vector<uint32_t> batch_tokens = {11};
@@ -494,9 +540,14 @@ int main() {
     }
 
     // =========================================================================
-    // Test 3: Tiny Token Ring (ring_capacity = 4, > 24 logical blocks) Wrap-Around Stress
+    // Test 3：极小 Token Ring（ring_capacity = 4）回绕反压并发压力测试
     // =========================================================================
     {
+// Ascend-GC-MoE 四阶段全链路集成测试（支持 HOST_NATIVE_SIM 16-Die 并发与 CANN tikicpulib CPU 孪生调试）：
+//   Test 1: W1 Gate/Up 16 行交错 FRACTAL_NZ 打包与分形矩阵乘一致性校验
+//   Test 2: Mode A（双流 Green Context）与 Mode B（单根空间切分）逐比特一致与数值精度校验
+//   Test 3: 极小 Token Ring（ring_capacity=4）高频回绕反压并发校验
+//   Test 4: 零 Host 重置连续 10 轮 Parity 翻转重放（含空 Rank、极度偏斜、Shared Expert 及确定性复现）
 #if defined(ASCENDC_CPU_DEBUG)
         const uint32_t P = 1, E = 4, H = 64, I = 32, k = 4, cap = 32, bm = 16, rcap = 4;
         const std::vector<uint32_t> ring_tokens = {29};
@@ -525,9 +576,14 @@ int main() {
     }
 
     // =========================================================================
-    // Test 4: Zero-Host-Reset Parity Replays (16-Die EP16 in HOST_NATIVE_SIM, 1-Die in tikicpulib)
+    // Test 4：零 Host 重置连续 10 次 Parity 翻转重放（HOST_NATIVE_SIM 跑满 16-Die EP16，tikicpulib 跑单 Die）
     // =========================================================================
     {
+// Ascend-GC-MoE 四阶段全链路集成测试（支持 HOST_NATIVE_SIM 16-Die 并发与 CANN tikicpulib CPU 孪生调试）：
+//   Test 1: W1 Gate/Up 16 行交错 FRACTAL_NZ 打包与分形矩阵乘一致性校验
+//   Test 2: Mode A（双流 Green Context）与 Mode B（单根空间切分）逐比特一致与数值精度校验
+//   Test 3: 极小 Token Ring（ring_capacity=4）高频回绕反压并发校验
+//   Test 4: 零 Host 重置连续 10 轮 Parity 翻转重放（含空 Rank、极度偏斜、Shared Expert 及确定性复现）
 #if defined(ASCENDC_CPU_DEBUG)
         const uint32_t P = 1, E = 4, H = 64, I = 32, k = 4, cap = 16, bm = 16, rcap = 16;
         MultiRankHarness h(P, E, H, I, k, cap, bm, rcap, /*shared=*/1, 8, 20, 16, 505);

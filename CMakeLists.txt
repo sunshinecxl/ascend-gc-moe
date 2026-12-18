@@ -1,11 +1,11 @@
 cmake_minimum_required(VERSION 3.18)
 project(ascend_gc_moe LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # RUN_MODE 运行模式说明：
-#   sim -> HOST_NATIVE_SIM（零依赖 C++20 多线程达芬奇架构仿真）
+#   sim -> HOST_NATIVE_SIM（零依赖 C++17 多线程达芬奇架构仿真）
 #   cpu -> ASCENDC_CPU_DEBUG（CANN 8.5.2 官方 tikicpulib CPU 孪生调试）
 #   npu -> ASCEND_NPU（昇腾 910C NPU 实卡编译，ascendc.cmake + cann-shmem）
 set(RUN_MODE "sim" CACHE STRING "Build mode: sim | cpu | npu")
@@ -74,10 +74,12 @@ function(ascend_gc_resolve_cann_paths)
         PATHS
             "${_resolved_cann}/compiler/tikcpp/tikcfw"
             "${_resolved_cann}/tools/tikcpp/tikcfw"
+            "${_resolved_cann}/toolkit/tools/tikcpp/tikcfw"
             "${_resolved_cann}/include/tikcpp/tikcfw"
             "${_resolved_cann}/aarch64-linux/tikcpp/tikcfw"
             "${_resolved_cann}/x86_64-linux/tikcpp/tikcfw"
             "${_resolved_cann}/tools/tikicpulib/lib/include"
+            "${_resolved_cann}/toolkit/tools/tikicpulib/lib/include"
         NO_DEFAULT_PATH
     )
     if(NOT _tikcfw_dir)
@@ -112,7 +114,7 @@ function(ascend_gc_resolve_cann_paths)
     endif()
     set(TIKICPULIB_INCLUDE_DIR "${_tikicpu_inc}" PARENT_SCOPE)
 
-    # 解析 SOC_VERSION（优先外部传入，其次 acl.get_soc_name() 探测，CPU 模式下无匹配库则回落至 Ascend910B1）
+    # 解析 SOC_VERSION（优先外部传入，其次 acl.get_soc_name() 探测，CPU 模式下若不存在则回落至 Ascend910B1）
     set(_soc "")
     if(DEFINED SOC_VERSION AND NOT "${SOC_VERSION}" STREQUAL "")
         set(_soc "${SOC_VERSION}")
@@ -135,6 +137,7 @@ function(ascend_gc_resolve_cann_paths)
         set(_has_910_93 FALSE)
         foreach(_chk
             "${_resolved_cann}/tools/tikicpulib/lib/Ascend910_93"
+            "${_resolved_cann}/toolkit/tools/tikicpulib/lib/Ascend910_93"
             "${_resolved_cann}/aarch64-linux/tools/tikicpulib/lib/Ascend910_93"
             "${_resolved_cann}/x86_64-linux/tools/tikicpulib/lib/Ascend910_93"
             "${_cmake_dir}"
@@ -161,10 +164,10 @@ function(ascend_gc_resolve_cann_paths)
             set(_soc "Ascend910_93")
         endif()
     elseif(RUN_MODE STREQUAL "cpu")
-        # If auto-detected NPU SoC has no matching tikicpulib dir, fall back to Ascend910B1 (dav-c220 equivalent)
         set(_soc_lib_ok FALSE)
         foreach(_libbase
             "${_resolved_cann}/tools/tikicpulib/lib/${_soc}"
+            "${_resolved_cann}/toolkit/tools/tikicpulib/lib/${_soc}"
             "${_resolved_cann}/aarch64-linux/tools/tikicpulib/lib/${_soc}"
             "${_resolved_cann}/x86_64-linux/tools/tikicpulib/lib/${_soc}"
         )
@@ -172,6 +175,9 @@ function(ascend_gc_resolve_cann_paths)
                 set(_soc_lib_ok TRUE)
             endif()
         endforeach()
+        if(NOT _soc_lib_ok AND EXISTS "${_resolved_cann}/toolkit/tools/tikicpulib/lib/cmake/tikicpulib-config.cmake")
+            set(_soc_lib_ok TRUE)
+        endif()
         if(NOT _soc_lib_ok AND NOT EXISTS "${_cmake_dir}/ascendc.cmake")
             set(_soc "Ascend910B1")
         endif()
@@ -236,86 +242,115 @@ elseif(RUN_MODE STREQUAL "cpu")
         csrc/kernels/role3_finalize.cpp
     )
 
-    if(ASCENDC_CMAKE_DIR AND EXISTS "${ASCENDC_CMAKE_DIR}/ascendc.cmake")
-        include("${ASCENDC_CMAKE_DIR}/ascendc.cmake")
-        ascend_gc_add_kernel_lib(probe_kernels_cpu ${_probe_kernel_srcs})
-        ascend_gc_add_kernel_lib(gc_moe_kernels_cpu ${_moe_kernel_srcs})
-
-        ascend_gc_kernel_defs(probe_kernels_cpu ASCENDC_CPU_DEBUG __CCE_KT_TEST__=1 ASCENDC_KERNEL_SOURCE)
-        ascend_gc_kernel_defs(gc_moe_kernels_cpu ASCENDC_CPU_DEBUG __CCE_KT_TEST__=1 ASCENDC_KERNEL_SOURCE)
-        if(TIKCFW_INCLUDE_DIR)
-            ascend_gc_kernel_incs(probe_kernels_cpu ${TIKCFW_INCLUDE_DIR})
-            ascend_gc_kernel_incs(gc_moe_kernels_cpu ${TIKCFW_INCLUDE_DIR})
-        endif()
-        if(TIKICPULIB_INCLUDE_DIR)
-            ascend_gc_kernel_incs(probe_kernels_cpu ${TIKICPULIB_INCLUDE_DIR})
-            ascend_gc_kernel_incs(gc_moe_kernels_cpu ${TIKICPULIB_INCLUDE_DIR})
-        endif()
-    else()
-        list(APPEND CMAKE_PREFIX_PATH
+    # 定位原始 tikicpulib-config.cmake 并做构建期内联防重打补丁：
+    # CANN 8.5.2 自带的 tikicpulib-config.cmake 存在无 if(NOT TARGET) 保护的重复 ALIAS 目标（如 bs9sx2aa / mc61am21aa），
+    # 且 ascendc_library 每次调用都会重调 find_package(tikicpulib)；CPU 模式下直接加载单次清洗后的配置文件。
+    find_file(_orig_tikicpu_cfg
+        NAMES tikicpulib-config.cmake tikicpulibConfig.cmake
+        PATHS
+            "${ASCEND_HOME_PATH}/toolkit/tools/tikicpulib/lib/cmake"
             "${ASCEND_HOME_PATH}/tools/tikicpulib/lib/cmake"
             "${ASCEND_HOME_PATH}/aarch64-linux/tools/tikicpulib/lib/cmake"
             "${ASCEND_HOME_PATH}/x86_64-linux/tools/tikicpulib/lib/cmake"
-        )
-        find_package(tikicpulib REQUIRED)
+        NO_DEFAULT_PATH
+    )
+    if(NOT _orig_tikicpu_cfg)
+        file(GLOB_RECURSE _cfg_found "${ASCEND_HOME_PATH}/**/tikicpulib-config.cmake" "${ASCEND_HOME_PATH}/**/tikicpulibConfig.cmake")
+        if(_cfg_found)
+            list(GET _cfg_found 0 _orig_tikicpu_cfg)
+        endif()
+    endif()
+    if(NOT _orig_tikicpu_cfg OR NOT EXISTS "${_orig_tikicpu_cfg}")
+        message(FATAL_ERROR "Could not locate tikicpulib-config.cmake under ${ASCEND_HOME_PATH}")
+    endif()
 
-        set(_tikicpu_target "")
-        string(TOLOWER "${SOC_VERSION}" _soc_lower)
-        foreach(_cand
-            "tikicpulib::${SOC_VERSION}"
-            "tikicpulib::${_soc_lower}"
-            "tikicpulib::Ascend910_93"
-            "tikicpulib::ascend910_93"
-            "tikicpulib::Ascend910B1"
-            "tikicpulib::ascend910b1"
-            "tikicpulib::Ascend910B"
-            "tikicpulib::ascend910b"
-        )
-            if(TARGET "${_cand}")
-                set(_tikicpu_target "${_cand}")
+    get_filename_component(_orig_tikicpu_dir "${_orig_tikicpu_cfg}" DIRECTORY)
+    file(READ "${_orig_tikicpu_cfg}" _tiki_raw)
+    string(REPLACE "\${CMAKE_CURRENT_LIST_DIR}" "${_orig_tikicpu_dir}" _tiki_patched "${_tiki_raw}")
+    string(REPLACE "\${CMAKE_CURRENT_LIST_FILE}" "${_orig_tikicpu_cfg}" _tiki_patched "${_tiki_patched}")
+    string(REGEX REPLACE
+        "(^|[\r\n])([ \t]*)add_library[ \t]*\\([ \t]*([^ \t\r\n()]+)[ \t]+ALIAS[ \t]+([^ \t\r\n()]+)[ \t]*\\)"
+        "\\1\\2if(NOT TARGET \\3)\n\\2  add_library(\\3 ALIAS \\4)\n\\2endif()"
+        _tiki_patched "${_tiki_patched}")
+    string(REGEX REPLACE
+        "(^|[\r\n])([ \t]*)add_library[ \t]*\\([ \t]*([^ \t\r\n()]+)[ \t]+(SHARED|STATIC|INTERFACE|UNKNOWN)[ \t]+IMPORTED([^()\r\n]*)\\)"
+        "\\1\\2if(NOT TARGET \\3)\n\\2  add_library(\\3 \\4 IMPORTED\\5)\n\\2endif()"
+        _tiki_patched "${_tiki_patched}")
+
+    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/patched_tikicpulib")
+    set(_patched_tikicpu_cfg "${CMAKE_BINARY_DIR}/patched_tikicpulib/tikicpulib-config.cmake")
+    file(WRITE "${_patched_tikicpu_cfg}" "${_tiki_patched}")
+    if(NOT DEFINED _ASCEND_GC_TIKICPULIB_INCLUDED)
+        set(_ASCEND_GC_TIKICPULIB_INCLUDED TRUE)
+        include("${_patched_tikicpu_cfg}")
+    endif()
+
+    # 解析匹配当前 SOC_VERSION 的 tikicpulib 目标
+    set(_tikicpu_target "")
+    string(TOLOWER "${SOC_VERSION}" _soc_lower)
+    foreach(_cand
+        "tikicpulib::${SOC_VERSION}"
+        "tikicpulib::${_soc_lower}"
+        "tikicpulib::Ascend910_9391"
+        "tikicpulib::Ascend910_9381"
+        "tikicpulib::Ascend910_9392"
+        "tikicpulib::Ascend910_9382"
+        "tikicpulib::Ascend910_9372"
+        "tikicpulib::Ascend910_9362"
+        "tikicpulib::Ascend910_93"
+        "tikicpulib::Ascend910B1"
+        "tikicpulib::ascend910B1"
+        "tikicpulib::Ascend910B"
+    )
+        if(TARGET "${_cand}")
+            set(_tikicpu_target "${_cand}")
+            break()
+        endif()
+    endforeach()
+    if(NOT _tikicpu_target)
+        string(REGEX MATCHALL "tikicpulib::[A-Za-z0-9_\\-]+" _matches "${_tiki_patched}")
+        foreach(_m IN LISTS _matches)
+            if(TARGET "${_m}")
+                set(_tikicpu_target "${_m}")
                 break()
             endif()
         endforeach()
-        if(NOT _tikicpu_target AND tikicpulib_DIR)
-            file(GLOB _tcmake "${tikicpulib_DIR}/*.cmake")
-            foreach(_f IN LISTS _tcmake)
-                file(READ "${_f}" _content)
-                string(REGEX MATCHALL "tikicpulib::[A-Za-z0-9_]+" _matches "${_content}")
-                foreach(_m IN LISTS _matches)
-                    if(TARGET "${_m}")
-                        set(_tikicpu_target "${_m}")
-                        break()
-                    endif()
-                endforeach()
-                if(_tikicpu_target)
-                    break()
-                endif()
-            endforeach()
-        endif()
-        if(NOT _tikicpu_target)
-            message(FATAL_ERROR "Could not locate any tikicpulib::<soc> target in ${tikicpulib_DIR}")
-        endif()
-        message(STATUS "Fallback tikicpulib target: ${_tikicpu_target}")
+    endif()
+    if(NOT _tikicpu_target)
+        message(FATAL_ERROR "Could not find any tikicpulib::<soc> target after loading ${_patched_tikicpu_cfg}")
+    endif()
+    message(STATUS "CPU Debug using patched tikicpulib (${_orig_tikicpu_cfg}) -> target: ${_tikicpu_target}")
 
-        add_library(probe_kernels_cpu STATIC ${_probe_kernel_srcs})
-        add_library(gc_moe_kernels_cpu STATIC ${_moe_kernel_srcs})
-        foreach(_klib probe_kernels_cpu gc_moe_kernels_cpu)
-            target_compile_definitions(${_klib} PRIVATE ASCENDC_CPU_DEBUG __CCE_KT_TEST__=1 ASCENDC_KERNEL_SOURCE)
-            if(TIKCFW_INCLUDE_DIR)
-                target_include_directories(${_klib} PRIVATE ${TIKCFW_INCLUDE_DIR})
-            endif()
-            if(TIKICPULIB_INCLUDE_DIR)
-                target_include_directories(${_klib} PRIVATE ${TIKICPULIB_INCLUDE_DIR})
-            endif()
-            target_link_libraries(${_klib} PUBLIC ${_tikicpu_target})
-        endforeach()
+    # Kernel 静态库：显式注入 ASCENDC_KERNEL_SOURCE=1 与 tikcfw 头路径
+    set(_cpu_kernel_incs "")
+    if(TIKCFW_INCLUDE_DIR)
+        list(APPEND _cpu_kernel_incs "${TIKCFW_INCLUDE_DIR}")
+        if(EXISTS "${TIKCFW_INCLUDE_DIR}/impl")
+            list(APPEND _cpu_kernel_incs "${TIKCFW_INCLUDE_DIR}/impl")
+        endif()
+        if(EXISTS "${TIKCFW_INCLUDE_DIR}/interface")
+            list(APPEND _cpu_kernel_incs "${TIKCFW_INCLUDE_DIR}/interface")
+        endif()
+    endif()
+    if(TIKICPULIB_INCLUDE_DIR)
+        list(APPEND _cpu_kernel_incs "${TIKICPULIB_INCLUDE_DIR}")
     endif()
 
-    # Host 侧可执行目标：仅定义 ASCENDC_CPU_DEBUG（不注入 ASCENDC_KERNEL_SOURCE），确保 Host 编译单元不拉入 kernel_operator.h
+    add_library(probe_kernels_cpu STATIC ${_probe_kernel_srcs})
+    add_library(gc_moe_kernels_cpu STATIC ${_moe_kernel_srcs})
+    foreach(_klib probe_kernels_cpu gc_moe_kernels_cpu)
+        target_compile_definitions(${_klib} PRIVATE ASCENDC_CPU_DEBUG=1 __CCE_KT_TEST__=1 ASCENDC_KERNEL_SOURCE=1)
+        target_compile_options(${_klib} PRIVATE -g -O2 -fPIC)
+        target_include_directories(${_klib} PRIVATE ${_cpu_kernel_incs})
+        target_link_libraries(${_klib} PUBLIC ${_tikicpu_target})
+    endforeach()
+
+    # Host 侧可执行目标：仅定义 ASCENDC_CPU_DEBUG=1（不注入 ASCENDC_KERNEL_SOURCE），确保 Host 编译单元不拉入 kernel_operator.h
     add_executable(probe_green_context_cpu
         tests/probe_green_context.cpp
     )
-    target_compile_definitions(probe_green_context_cpu PRIVATE ASCENDC_CPU_DEBUG __CCE_KT_TEST__=1)
+    target_compile_definitions(probe_green_context_cpu PRIVATE ASCENDC_CPU_DEBUG=1 __CCE_KT_TEST__=1)
+    target_compile_options(probe_green_context_cpu PRIVATE -g -O2)
     target_include_directories(probe_green_context_cpu PRIVATE
         ${TIKICPULIB_INCLUDE_DIR}
         ${ASCEND_HOME_PATH}/include
@@ -328,7 +363,8 @@ elseif(RUN_MODE STREQUAL "cpu")
         csrc/runtime/green_ctx_pair.cpp
         csrc/runtime/shmem_workspace.cpp
     )
-    target_compile_definitions(test_cpu_twin_debug_cann PRIVATE ASCENDC_CPU_DEBUG __CCE_KT_TEST__=1)
+    target_compile_definitions(test_cpu_twin_debug_cann PRIVATE ASCENDC_CPU_DEBUG=1 __CCE_KT_TEST__=1)
+    target_compile_options(test_cpu_twin_debug_cann PRIVATE -g -O2)
     target_include_directories(test_cpu_twin_debug_cann PRIVATE
         ${TIKICPULIB_INCLUDE_DIR}
         ${ASCEND_HOME_PATH}/include

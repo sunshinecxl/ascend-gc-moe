@@ -53,7 +53,7 @@ def build_extensions():
                 str(ROOT / "build_npu"),
             ],
             libraries=["ascendcl", "runtime", shmem_lib_name, "gc_moe_kernels", "torch_npu"],
-            extra_compile_args=["-std=c++20", "-O3", "-DASCEND_NPU", "-DUSE_ACLSHMEM_DEVICE_API"],
+            extra_compile_args=["-std=c++17", "-O3", "-DASCEND_NPU", "-DUSE_ACLSHMEM_DEVICE_API"],
         )
     ]
 

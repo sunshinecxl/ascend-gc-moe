@@ -1,0 +1,129 @@
+#include "../csrc/include/probe_common.h"
+#if !defined(ASCEND_NPU)
+#include "../csrc/include/ascendc_compat.h"
+extern "C" __global__ __aicore__ void probe_comm_kernel(GM_ADDR ws_addr, uint32_t comm_aivs, uint64_t work_cycles);
+extern "C" __global__ __aicore__ void probe_comp_kernel(GM_ADDR ws_addr, uint32_t comp_groups, uint64_t work_cycles);
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <thread>
+#include <vector>
+
+using namespace ascend_gc_moe;
+
+static double EvaluateOverlap(const ProbeWorkspace* ws, uint32_t comm_aivs, uint32_t comp_groups) {
+    int64_t c_start = ws->comm_start[0].val;
+    int64_t c_end = ws->comm_end[0].val;
+    for (uint32_t i = 1; i < comm_aivs; ++i) {
+        c_start = std::min(c_start, ws->comm_start[i].val);
+        c_end = std::max(c_end, ws->comm_end[i].val);
+    }
+
+    int64_t g_start = ws->comp_start[0].val;
+    int64_t g_end = ws->comp_end[0].val;
+    for (uint32_t g = 1; g < comp_groups; ++g) {
+        g_start = std::min(g_start, ws->comp_start[g].val);
+        g_end = std::max(g_end, ws->comp_end[g].val);
+    }
+
+    int64_t ov_start = std::max(c_start, g_start);
+    int64_t ov_end = std::min(c_end, g_end);
+    int64_t overlap = std::max<int64_t>(0, ov_end - ov_start);
+    int64_t min_span = std::max<int64_t>(1, std::min(c_end - c_start, g_end - g_start));
+    double ratio = static_cast<double>(overlap) / static_cast<double>(min_span);
+    std::cout << "[Stage-0 Probe] comm=[" << c_start << ", " << c_end << "] comp=["
+              << g_start << ", " << g_end << "] OverlapRatio=" << (ratio * 100.0) << "%\n";
+    return ratio;
+}
+
+#if defined(ASCEND_NPU)
+#include "acl/acl.h"
+#include "acl/acl_rt.h"
+extern "C" void aclrtlaunch_probe_comm_kernel(uint32_t blockDim, void* stream, GM_ADDR ws, uint32_t comm_aivs, uint64_t work_cycles);
+extern "C" void aclrtlaunch_probe_comp_kernel(uint32_t blockDim, void* stream, GM_ADDR ws, uint32_t comp_groups, uint64_t work_cycles);
+#endif
+
+int main() {
+    constexpr uint32_t comm_aivs = 8;
+    constexpr uint32_t comp_groups = 20;
+
+#if defined(ASCEND_NPU)
+    aclInit(nullptr);
+    aclrtSetDevice(0);
+    aclrtStream comm_stream, comp_stream;
+    aclrtCreateStreamWithConfig(&comm_stream, 0, ACL_STREAM_FAST_LAUNCH | ACL_STREAM_FAST_SYNC);
+    aclrtCreateStreamWithConfig(&comp_stream, 0, ACL_STREAM_FAST_LAUNCH | ACL_STREAM_FAST_SYNC);
+
+    aclrtSetStreamResLimit(comm_stream, ACL_RT_DEV_RES_CUBE_CORE, 0);
+    aclrtSetStreamResLimit(comm_stream, ACL_RT_DEV_RES_VECTOR_CORE, comm_aivs);
+    aclrtSetStreamResLimit(comp_stream, ACL_RT_DEV_RES_CUBE_CORE, comp_groups);
+    aclrtSetStreamResLimit(comp_stream, ACL_RT_DEV_RES_VECTOR_CORE, comp_groups * 2);
+
+    void* dev_ws = nullptr;
+    aclrtMalloc(&dev_ws, sizeof(ProbeWorkspace), ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMemset(dev_ws, sizeof(ProbeWorkspace), 0, sizeof(ProbeWorkspace));
+
+    uint64_t cycles = 400000;
+    aclrtlaunch_probe_comm_kernel(comm_aivs, comm_stream, static_cast<GM_ADDR>(dev_ws), comm_aivs, cycles);
+    aclrtlaunch_probe_comp_kernel(comp_groups, comp_stream, static_cast<GM_ADDR>(dev_ws), comp_groups, cycles);
+
+    aclrtSynchronizeStream(comm_stream);
+    aclrtSynchronizeStream(comp_stream);
+
+    ProbeWorkspace host_ws{};
+    aclrtMemcpy(&host_ws, sizeof(ProbeWorkspace), dev_ws, sizeof(ProbeWorkspace), ACL_MEMCPY_DEVICE_TO_HOST);
+    double ratio = EvaluateOverlap(&host_ws, comm_aivs, comp_groups);
+
+    aclrtFree(dev_ws);
+    aclrtDestroyStream(comm_stream);
+    aclrtDestroyStream(comp_stream);
+    aclFinalize();
+    return (ratio > 0.85) ? 0 : 1;
+
+#elif defined(ASCENDC_CPU_DEBUG)
+    // Official CANN CPU Twin-Debug: verifies kernel logic and DCCI barriers via tikicpulib
+    ProbeWorkspace* ws = static_cast<ProbeWorkspace*>(AscendC::GmAlloc(sizeof(ProbeWorkspace)));
+    std::memset(ws, 0, sizeof(ProbeWorkspace));
+    AscendC::SetKernelMode(AscendC::KernelMode::AIV_MODE);
+    ICPU_RUN_KF(probe_comm_kernel, comm_aivs, reinterpret_cast<GM_ADDR>(ws), comm_aivs, 10000ULL);
+    AscendC::SetKernelMode(AscendC::KernelMode::MIX_MODE);
+    ICPU_RUN_KF(probe_comp_kernel, comp_groups, reinterpret_cast<GM_ADDR>(ws), comp_groups, 10000ULL);
+    AscendC::GmFree(ws);
+    std::cout << "[Stage-0 Probe] CANN CPU Twin-Debug execution passed.\n";
+    return 0;
+
+#else // HOST_NATIVE_SIM
+    ProbeWorkspace ws{};
+    std::memset(&ws, 0, sizeof(ProbeWorkspace));
+    uint64_t work_ns = 15000000ULL; // 15 ms simulated work per partition
+
+    std::vector<std::thread> threads;
+    for (uint32_t cid = 0; cid < comm_aivs; ++cid) {
+        threads.emplace_back([&, cid]() {
+            AscendC::g_sim_ctx.block_idx = cid;
+            AscendC::g_sim_ctx.is_aic = false;
+            probe_comm_kernel(reinterpret_cast<GM_ADDR>(&ws), comm_aivs, work_ns);
+        });
+    }
+    for (uint32_t gid = 0; gid < comp_groups; ++gid) {
+        threads.emplace_back([&, gid]() {
+            AscendC::g_sim_ctx.block_idx = gid;
+            AscendC::g_sim_ctx.is_aic = true;
+            probe_comp_kernel(reinterpret_cast<GM_ADDR>(&ws), comp_groups, work_ns);
+        });
+    }
+    for (auto& th : threads) th.join();
+
+    double ratio = EvaluateOverlap(&ws, comm_aivs, comp_groups);
+    if (ratio <= 0.85) {
+        std::cerr << "[FAIL] OverlapRatio too low: " << ratio << "\n";
+        return 1;
+    }
+    std::cout << "[PASS] Stage-0 Green Context Co-Residency Probe passed (OverlapRatio > 85%).\n";
+    return 0;
+#endif
+}

@@ -1,0 +1,246 @@
+#pragma once
+
+#include "../include/gc_dcci_barrier.h"
+
+namespace ascend_gc_moe {
+
+class Role1DispatchDevice {
+public:
+    __aicore__ inline void Init(
+        GM_ADDR symm_base,
+        const AscendGCMoeTiling& tiling,
+        uint32_t comm_id,
+        uint32_t num_comm_aivs) {
+        symm_base_ = symm_base;
+        tiling_ = tiling;
+        comm_id_ = comm_id;
+        num_comm_aivs_ = num_comm_aivs;
+
+        // UB budget: 32KB x_staging + 16KB scratch counts/offsets = 48KB << 192KB limit
+        pipe_.InitBuffer(ub_x_buf_, 32 * 1024);
+        pipe_.InitBuffer(ub_scratch_buf_, 16 * 1024);
+    }
+
+    __aicore__ inline void Process() {
+        __gm__ AscendSymmHeader* hdr = GetLocalHeader(symm_base_);
+        const uint32_t parity = static_cast<uint32_t>(GcLoadSignal(&hdr->recv_parity) & 1LL);
+        const int64_t epoch = GcLoadSignal(&hdr->role3_epoch) + 1;
+
+        const uint32_t P = tiling_.num_ranks;
+        const uint32_t my_pe = tiling_.my_pe;
+        const uint32_t E = tiling_.num_experts;
+        const uint32_t e_local = tiling_.local_experts;
+        const uint32_t T = tiling_.tokens_this_rank;
+        const uint32_t k = tiling_.topk;
+        const uint32_t H = tiling_.hidden;
+        const uint32_t B_M = tiling_.block_m;
+        const uint32_t ring_cap = tiling_.ring_capacity;
+
+        auto x_ub = ub_x_buf_.Get<int8_t>();
+        auto scratch_i32 = ub_scratch_buf_.Get<int32_t>();
+
+        // 1. Local route counting & outgoing metadata packing (core 0 of comm partition)
+        if (comm_id_ == 0) {
+            __gm__ const int32_t* topk_idx = reinterpret_cast<__gm__ const int32_t*>(symm_base_ + tiling_.off_topk_idx);
+            __gm__ const float* topk_w = reinterpret_cast<__gm__ const float*>(symm_base_ + tiling_.off_topk_weights);
+            __gm__ RoutedTokenMeta* out_meta = reinterpret_cast<__gm__ RoutedTokenMeta*>(symm_base_ + tiling_.off_outgoing_meta[parity]);
+
+            // Layout inside 16KB scratch_i32 (4096 int32s):
+            // [0..511]: counts, [512..1023]: offsets, [1024..1535]: cursors
+            for (uint32_t e = 0; e < E; ++e) {
+                scratch_i32.SetValue(e, 0);
+            }
+            for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t j = 0; j < k; ++j) {
+                    int32_t exp_id = topk_idx[t * k + j];
+                    if (exp_id >= 0 && static_cast<uint32_t>(exp_id) < E) {
+                        scratch_i32.SetValue(exp_id, scratch_i32.GetValue(exp_id) + 1);
+                    }
+                }
+            }
+            int32_t prefix = 0;
+            for (uint32_t e = 0; e < E; ++e) {
+                int32_t c = scratch_i32.GetValue(e);
+                scratch_i32.SetValue(512u + e, prefix);
+                scratch_i32.SetValue(1024u + e, prefix);
+                prefix += c;
+            }
+            for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t j = 0; j < k; ++j) {
+                    int32_t exp_id = topk_idx[t * k + j];
+                    if (exp_id >= 0 && static_cast<uint32_t>(exp_id) < E) {
+                        int32_t pos = scratch_i32.GetValue(1024u + exp_id);
+                        scratch_i32.SetValue(1024u + exp_id, pos + 1);
+                        out_meta[pos].src_pe = static_cast<int32_t>(my_pe);
+                        out_meta[pos].src_token = static_cast<int32_t>(t);
+                        out_meta[pos].topk_slot = static_cast<int32_t>(j);
+                        out_meta[pos].route_weight = topk_w[t * k + j];
+                    }
+                }
+            }
+            AscendC::PipeBarrier<AscendC::PIPE_MTE3>();
+
+            // Publish (src_offset << 32 | count) to each target Die's double-buffered recv matrix
+            for (uint32_t e = 0; e < E; ++e) {
+                uint32_t dst_pe = e / e_local;
+                uint32_t loc_e = e % e_local;
+                uint32_t cnt = static_cast<uint32_t>(scratch_i32.GetValue(e));
+                uint32_t off = static_cast<uint32_t>(scratch_i32.GetValue(512u + e));
+                int64_t packed = (static_cast<int64_t>(off) << 32) | static_cast<int64_t>(cnt);
+                __gm__ AscendSymmHeader* peer_hdr = GetPeerHeader(hdr, dst_pe);
+                __gm__ CachelineSignal* dst_sig = &peer_hdr->expert_recv_matrix[parity][loc_e * P + my_pe];
+#if defined(ASCEND_NPU) && defined(USE_ACLSHMEM_DEVICE_API)
+                if (dst_pe != my_pe) {
+                    aclshmem_long_p(reinterpret_cast<__gm__ int64_t*>(&dst_sig->val), packed, static_cast<int>(dst_pe));
+                    continue;
+                }
+#endif
+                GcStoreSignal(dst_sig, packed);
+            }
+        }
+
+        // 2. Two-phase Tag-1 cross-Die barrier with cycle timeout
+        bool ok = Tag1CrossDieBarrier(
+            symm_base_, my_pe, P, comm_id_, num_comm_aivs_, epoch, tiling_.timeout_cycles);
+        if (!ok) {
+            if (comm_id_ == 0) {
+                GcStoreSignal(&hdr->total_logical_blocks, (epoch << 32) | 0LL);
+            }
+            return;
+        }
+
+        // 3. Build logical block descriptors on local rank (comm_id == 0)
+        __gm__ LogicalBlockDesc* descs = reinterpret_cast<__gm__ LogicalBlockDesc*>(symm_base_ + tiling_.off_logical_descs);
+        if (comm_id_ == 0) {
+            uint32_t n_blocks = 0;
+            for (uint32_t loc_e = 0; loc_e < e_local; ++loc_e) {
+                uint32_t total_toks = 0;
+                for (uint32_t src_pe = 0; src_pe < P; ++src_pe) {
+                    int64_t packed = GcLoadSignal(&hdr->expert_recv_matrix[parity][loc_e * P + src_pe]);
+                    total_toks += static_cast<uint32_t>(packed & 0xFFFFFFFFLL);
+                }
+                for (uint32_t off = 0; off < total_toks; off += B_M) {
+                    uint32_t vm = total_toks - off;
+                    if (vm > B_M) vm = B_M;
+                    descs[n_blocks].local_expert = static_cast<int32_t>(loc_e);
+                    descs[n_blocks].valid_m = static_cast<int32_t>(vm);
+                    descs[n_blocks].expert_token_offset = static_cast<int32_t>(off);
+                    descs[n_blocks].reserved = 0;
+                    n_blocks++;
+                }
+            }
+            AscendC::PipeBarrier<AscendC::PIPE_MTE3>();
+            GcStoreSignal(&hdr->total_logical_blocks, (epoch << 32) | static_cast<int64_t>(n_blocks));
+        }
+
+        // 4. Local barrier so all comm AIVs see logical_descs & total_logical_blocks
+        PartitionSoftBarrier(hdr->dispatch_soft_bar, comm_id_, num_comm_aivs_, epoch * 2 + 1);
+
+        const uint32_t n_blocks = static_cast<uint32_t>(GcLoadSignal(&hdr->total_logical_blocks) & 0xFFFFFFFFLL);
+        __gm__ int8_t* ring_x = reinterpret_cast<__gm__ int8_t*>(symm_base_ + tiling_.off_ring_x);
+        __gm__ float* ring_scale = reinterpret_cast<__gm__ float*>(symm_base_ + tiling_.off_ring_scale);
+        __gm__ RoutedTokenMeta* ring_meta = reinterpret_cast<__gm__ RoutedTokenMeta*>(symm_base_ + tiling_.off_ring_meta);
+
+        const bool p_is_pow2 = (P & (P - 1u)) == 0u;
+        const uint32_t ub_max_rows = (32u * 1024u) / H; // Safe chunk rows fitting in 32KB UB
+        const uint32_t chunk_rows = ub_max_rows > 0 ? ub_max_rows : 1u;
+
+        // 5. All comm AIVs pull assigned logical blocks into Token Ring and release per-block l1_full_count
+        for (uint32_t logical_idx = comm_id_; logical_idx < n_blocks; logical_idx += num_comm_aivs_) {
+            uint32_t ring_slot = logical_idx % ring_cap;
+            uint32_t ring_gen = logical_idx / ring_cap;
+
+            if (ring_gen > 0) {
+                while (GcLoadSignal(&hdr->l1_empty_count[ring_slot]) < static_cast<int64_t>(ring_gen)) {
+                    GcSpinPause();
+                }
+            }
+
+            LogicalBlockDesc desc = descs[logical_idx];
+            uint32_t loc_e = static_cast<uint32_t>(desc.local_expert);
+            uint32_t valid_m = static_cast<uint32_t>(desc.valid_m);
+            uint32_t exp_off = static_cast<uint32_t>(desc.expert_token_offset);
+            uint32_t m_hw = AlignUpU32(valid_m, 16u);
+            if (m_hw > B_M) m_hw = B_M;
+
+            uint64_t ring_row_base = static_cast<uint64_t>(ring_slot) * B_M;
+            __gm__ int8_t* dst_x_block = ring_x + ring_row_base * H;
+            __gm__ float* dst_sc_block = ring_scale + ring_row_base;
+            __gm__ RoutedTokenMeta* dst_meta_block = ring_meta + ring_row_base;
+
+            // Walk peer counts in sibling-Die-first affinity order (my_pe ^ step)
+            uint32_t cum = 0;
+            uint32_t written = 0;
+            for (uint32_t step = 0; step < P && written < valid_m; ++step) {
+                uint32_t src_pe = p_is_pow2 ? (my_pe ^ step) : ((my_pe + step) % P);
+                int64_t packed = GcLoadSignal(&hdr->expert_recv_matrix[parity][loc_e * P + src_pe]);
+                uint32_t cnt = static_cast<uint32_t>(packed & 0xFFFFFFFFLL);
+                uint32_t src_meta_base = static_cast<uint32_t>((static_cast<uint64_t>(packed) >> 32) & 0xFFFFFFFFULL);
+
+                uint32_t range_end = cum + cnt;
+                uint32_t win_start = exp_off;
+                uint32_t win_end = exp_off + valid_m;
+
+                if (range_end > win_start && cum < win_end) {
+                    uint32_t ov_start = (cum > win_start) ? cum : win_start;
+                    uint32_t ov_end = (range_end < win_end) ? range_end : win_end;
+                    GM_ADDR peer_base = GetPeerBase(hdr, src_pe);
+                    __gm__ const RoutedTokenMeta* peer_meta = reinterpret_cast<__gm__ const RoutedTokenMeta*>(
+                        peer_base + tiling_.off_outgoing_meta[parity]);
+                    __gm__ const int8_t* peer_x = reinterpret_cast<__gm__ const int8_t*>(
+                        peer_base + tiling_.off_input_x);
+                    __gm__ const float* peer_sc = reinterpret_cast<__gm__ const float*>(
+                        peer_base + tiling_.off_input_scale);
+
+                    for (uint32_t pos = ov_start; pos < ov_end; ) {
+                        uint32_t batch = ov_end - pos;
+                        if (batch > chunk_rows) batch = chunk_rows;
+                        for (uint32_t bi = 0; bi < batch; ++bi) {
+                            uint32_t local_in_peer = (pos + bi) - cum;
+                            RoutedTokenMeta m = peer_meta[src_meta_base + local_in_peer];
+                            uint32_t dst_r = (pos + bi) - exp_off;
+                            dst_meta_block[dst_r] = m;
+                            dst_sc_block[dst_r] = peer_sc[m.src_token];
+
+                            // Pull H bytes of INT8 activation via UB staging
+                            GcCopyGmToUb(x_ub, peer_x + static_cast<uint64_t>(m.src_token) * H, H);
+                            GcCopyUbToGm(dst_x_block + static_cast<uint64_t>(dst_r) * H, x_ub, H);
+                        }
+                        pos += batch;
+                        written += batch;
+                    }
+                }
+                cum = range_end;
+            }
+
+            // Zero-pad alignment rows [valid_m .. m_hw - 1] for Cube 16-row tile safety
+            for (uint32_t pad_r = valid_m; pad_r < m_hw; ++pad_r) {
+                dst_sc_block[pad_r] = 0.0f;
+                dst_meta_block[pad_r].src_pe = -1;
+                dst_meta_block[pad_r].src_token = -1;
+                dst_meta_block[pad_r].topk_slot = -1;
+                dst_meta_block[pad_r].route_weight = 0.0f;
+                __gm__ int8_t* zrow = dst_x_block + static_cast<uint64_t>(pad_r) * H;
+                for (uint32_t c = 0; c < H; ++c) {
+                    zrow[c] = 0;
+                }
+            }
+
+            AscendC::PipeBarrier<AscendC::PIPE_MTE3>();
+            GcFlushScalarCache();
+            GcStoreSignal(&hdr->l1_full_count[ring_slot], static_cast<int64_t>(ring_gen + 1));
+        }
+    }
+
+private:
+    GM_ADDR symm_base_ = nullptr;
+    AscendGCMoeTiling tiling_{};
+    uint32_t comm_id_ = 0;
+    uint32_t num_comm_aivs_ = 8;
+
+    AscendC::TPipe pipe_;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> ub_x_buf_;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> ub_scratch_buf_;
+};
+
+} // namespace ascend_gc_moe

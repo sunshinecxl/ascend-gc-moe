@@ -1,0 +1,25 @@
+#define ASCENDC_KERNEL_SOURCE
+#include "role2_compute_impl.h"
+
+extern "C" __global__ __aicore__ void role2_compute_kernel(
+    GM_ADDR symm_base,
+    GM_ADDR w1_routed_nz,
+    GM_ADDR w2_routed_nz,
+    GM_ADDR w1_routed_scale,
+    GM_ADDR w2_routed_scale,
+    GM_ADDR w1_shared_nz,
+    GM_ADDR w2_shared_nz,
+    GM_ADDR w1_shared_scale,
+    GM_ADDR w2_shared_scale,
+    ascend_gc_moe::AscendGCMoeTiling tiling) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    uint32_t group_id = AscendC::GetBlockIdx();
+    if (group_id >= tiling.comp_groups) {
+        return;
+    }
+    ascend_gc_moe::Role2ComputeDevice op;
+    op.Init(symm_base, w1_routed_nz, w2_routed_nz, w1_routed_scale, w2_routed_scale,
+            w1_shared_nz, w2_shared_nz, w1_shared_scale, w2_shared_scale,
+            tiling, group_id, tiling.comp_groups);
+    op.Process();
+}

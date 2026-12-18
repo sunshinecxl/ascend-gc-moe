@@ -1,0 +1,318 @@
+#pragma once
+
+#include "gc_common.h"
+
+#if (defined(ASCEND_NPU) && (defined(__AICORE__) || defined(ASCENDC_KERNEL_SOURCE))) || defined(ASCENDC_CPU_DEBUG)
+
+#include "kernel_operator.h"
+#ifdef ASCENDC_CPU_DEBUG
+#include "tikicpulib.h"
+#endif
+#if defined(ASCEND_NPU) && defined(USE_ACLSHMEM_DEVICE_API)
+#include "shmem.h"
+#endif
+
+#else // HOST_NATIVE_SIM
+
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+
+namespace AscendC {
+
+enum class TPosition : uint8_t {
+    GM = 0,
+    A1 = 1,
+    B1 = 2,
+    A2 = 3,
+    B2 = 4,
+    CO1 = 5,
+    VECIN = 6,
+    VECOUT = 7,
+    VECCALC = 8
+};
+
+enum class CacheLine : uint8_t { SINGLE_CACHE_LINE = 0, ENTIRE_DATA_CACHE = 1 };
+enum class DcciDst : uint8_t { CACHELINE_OUT = 0 };
+enum class RoundMode : uint8_t { CAST_NONE = 0, CAST_RINT = 1, CAST_ROUND = 2 };
+
+struct PipeTag {};
+static constexpr int PIPE_MTE1 = 1;
+static constexpr int PIPE_MTE2 = 2;
+static constexpr int PIPE_MTE3 = 3;
+static constexpr int PIPE_M = 4;
+static constexpr int PIPE_V = 5;
+static constexpr int PIPE_FIX = 6;
+static constexpr int PIPE_S = 7;
+
+struct SimCoreGroupSync {
+    std::mutex mtx[16];
+    std::condition_variable cv[16];
+    int32_t aic_to_aiv0[16] = {0};
+    int32_t aic_to_aiv1[16] = {0};
+    int32_t aiv0_to_aic[16] = {0};
+    int32_t aiv1_to_aic[16] = {0};
+
+    void SetFlag(uint32_t flag_id, bool is_aic, uint32_t sub_block_idx) {
+        uint32_t id = flag_id & 15u;
+        {
+            std::lock_guard<std::mutex> lk(mtx[id]);
+            if (is_aic) {
+                aic_to_aiv0[id] += 1;
+                aic_to_aiv1[id] += 1;
+            } else if (sub_block_idx == 0) {
+                aiv0_to_aic[id] += 1;
+            } else {
+                aiv1_to_aic[id] += 1;
+            }
+        }
+        cv[id].notify_all();
+    }
+
+    void WaitFlag(uint32_t flag_id, bool is_aic, uint32_t sub_block_idx) {
+        uint32_t id = flag_id & 15u;
+        std::unique_lock<std::mutex> lk(mtx[id]);
+        if (is_aic) {
+            cv[id].wait(lk, [&] { return aiv0_to_aic[id] > 0 && aiv1_to_aic[id] > 0; });
+            aiv0_to_aic[id] -= 1;
+            aiv1_to_aic[id] -= 1;
+        } else if (sub_block_idx == 0) {
+            cv[id].wait(lk, [&] { return aic_to_aiv0[id] > 0; });
+            aic_to_aiv0[id] -= 1;
+        } else {
+            cv[id].wait(lk, [&] { return aic_to_aiv1[id] > 0; });
+            aic_to_aiv1[id] -= 1;
+        }
+    }
+};
+
+struct SimCoreCtx {
+    uint32_t block_idx = 0;
+    uint32_t sub_block_idx = 0;
+    bool is_aic = false;
+    SimCoreGroupSync* group_sync = nullptr;
+};
+
+inline thread_local SimCoreCtx g_sim_ctx;
+
+inline uint32_t GetBlockIdx() { return g_sim_ctx.block_idx; }
+inline uint32_t GetSubBlockIdx() { return g_sim_ctx.sub_block_idx; }
+inline bool SimIsAic() { return g_sim_ctx.is_aic; }
+inline bool SimIsAiv() { return !g_sim_ctx.is_aic; }
+
+inline uint64_t GetSystemCycle() {
+    auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+}
+
+#define KERNEL_TASK_TYPE_DEFAULT(x) ((void)0)
+#define ASCEND_IS_AIC (AscendC::SimIsAic())
+#define ASCEND_IS_AIV (AscendC::SimIsAiv())
+
+template <int PIPE>
+inline void PipeBarrier() {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+template <int MODE, int PIPE>
+inline void CrossCoreSetFlag(uint16_t flag_id) {
+    (void)MODE;
+    (void)PIPE;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (g_sim_ctx.group_sync) {
+        g_sim_ctx.group_sync->SetFlag(flag_id, g_sim_ctx.is_aic, g_sim_ctx.sub_block_idx);
+    }
+}
+
+template <int MODE>
+inline void CrossCoreWaitFlag(uint16_t flag_id) {
+    (void)MODE;
+    if (g_sim_ctx.group_sync) {
+        g_sim_ctx.group_sync->WaitFlag(flag_id, g_sim_ctx.is_aic, g_sim_ctx.sub_block_idx);
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+template <typename T>
+class LocalTensor {
+public:
+    LocalTensor() = default;
+    LocalTensor(T* ptr, size_t len) : ptr_(ptr), len_(len) {}
+    T* GetPhyAddr() const { return ptr_; }
+    T* data() const { return ptr_; }
+    size_t GetSize() const { return len_; }
+    void SetValue(size_t idx, T v) { ptr_[idx] = v; }
+    T GetValue(size_t idx) const { return ptr_[idx]; }
+    LocalTensor<T> operator[](size_t offset) const {
+        return LocalTensor<T>(ptr_ + offset, len_ > offset ? len_ - offset : 0);
+    }
+private:
+    T* ptr_ = nullptr;
+    size_t len_ = 0;
+};
+
+template <typename T>
+class GlobalTensor {
+public:
+    GlobalTensor() = default;
+    void SetGlobalBuffer(__gm__ T* ptr, size_t len) {
+        ptr_ = ptr;
+        len_ = len;
+    }
+    __gm__ T* GetPhyAddr() const { return ptr_; }
+    size_t GetSize() const { return len_; }
+    void SetValue(size_t idx, T v) { ptr_[idx] = v; }
+    T GetValue(size_t idx) const { return ptr_[idx]; }
+    GlobalTensor<T> operator[](size_t offset) const {
+        GlobalTensor<T> sub;
+        sub.SetGlobalBuffer(ptr_ + offset, len_ > offset ? len_ - offset : 0);
+        return sub;
+    }
+private:
+    __gm__ T* ptr_ = nullptr;
+    size_t len_ = 0;
+};
+
+template <TPosition POS>
+class TBuf {
+public:
+    void Attach(uint8_t* ptr, size_t bytes) {
+        ptr_ = ptr;
+        bytes_ = bytes;
+    }
+    template <typename T>
+    LocalTensor<T> Get() {
+        return LocalTensor<T>(reinterpret_cast<T*>(ptr_), bytes_ / sizeof(T));
+    }
+    size_t GetBytes() const { return bytes_; }
+private:
+    uint8_t* ptr_ = nullptr;
+    size_t bytes_ = 0;
+};
+
+// Enforces 910C hardware on-chip scratchpad capacity budgets per core:
+// L1 <= 512KB, L0A <= 64KB, L0B <= 64KB, L0C <= 128KB, UB <= 192KB.
+class TPipe {
+public:
+    template <TPosition POS>
+    void InitBuffer(TBuf<POS>& buf, size_t bytes) {
+        size_t aligned = ((bytes + 63ULL) / 64ULL) * 64ULL;
+        size_t limit = GetLimit(POS);
+        size_t& used = GetUsed(POS);
+        if (used + aligned > limit) {
+            throw std::runtime_error("SimTPipe exceeded hardware buffer budget!");
+        }
+        auto mem = std::make_unique<uint8_t[]>(aligned);
+        std::memset(mem.get(), 0, aligned);
+        buf.Attach(mem.get(), bytes);
+        used += aligned;
+        storage_.push_back(std::move(mem));
+    }
+
+private:
+    size_t used_l1_ = 0;
+    size_t used_l0a_ = 0;
+    size_t used_l0b_ = 0;
+    size_t used_l0c_ = 0;
+    size_t used_ub_ = 0;
+    std::vector<std::unique_ptr<uint8_t[]>> storage_;
+
+    static size_t GetLimit(TPosition pos) {
+        switch (pos) {
+            case TPosition::A1:
+            case TPosition::B1:
+                return ascend_gc_moe::L1_MAX_BYTES;
+            case TPosition::A2:
+            case TPosition::B2:
+                return ascend_gc_moe::L0AB_MAX_BYTES;
+            case TPosition::CO1:
+                return ascend_gc_moe::L0C_MAX_BYTES;
+            case TPosition::VECIN:
+            case TPosition::VECOUT:
+            case TPosition::VECCALC:
+                return ascend_gc_moe::UB_MAX_BYTES;
+            default:
+                return ascend_gc_moe::L1_MAX_BYTES;
+        }
+    }
+    size_t& GetUsed(TPosition pos) {
+        switch (pos) {
+            case TPosition::A1:
+            case TPosition::B1:
+                return used_l1_;
+            case TPosition::A2:
+                return used_l0a_;
+            case TPosition::B2:
+                return used_l0b_;
+            case TPosition::CO1:
+                return used_l0c_;
+            default:
+                return used_ub_;
+        }
+    }
+};
+
+template <typename T>
+inline void DataCopy(LocalTensor<T> dst, GlobalTensor<T> src, uint32_t count) {
+    std::memcpy(dst.GetPhyAddr(), src.GetPhyAddr(), static_cast<size_t>(count) * sizeof(T));
+}
+
+template <typename T>
+inline void DataCopy(GlobalTensor<T> dst, LocalTensor<T> src, uint32_t count) {
+    std::memcpy(dst.GetPhyAddr(), src.GetPhyAddr(), static_cast<size_t>(count) * sizeof(T));
+}
+
+template <typename T>
+inline void DataCopy(LocalTensor<T> dst, LocalTensor<T> src, uint32_t count) {
+    std::memcpy(dst.GetPhyAddr(), src.GetPhyAddr(), static_cast<size_t>(count) * sizeof(T));
+}
+
+template <typename T, CacheLine LINE, DcciDst DST>
+inline void DataCacheCleanAndInvalid(GlobalTensor<T> tensor) {
+    (void)LINE;
+    (void)DST;
+    (void)tensor;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+// Compute INT8 C[M, N] += A[M, K] * B_nz^T[N, K] where B_nz is packed in FRACTAL_NZ:
+// [K/32, N/16, 16, 32] (rows of N in 16-row blocks, cols of K in 32-col blocks).
+inline void MmadFractalNZInt8(int32_t* c_l0c, const int8_t* a_nd, const int8_t* b_fractal_nz,
+                              uint32_t m_hw, uint32_t n_tile, uint32_t k_tile,
+                              uint32_t a_stride_k, bool accumulate) {
+    if (!accumulate) {
+        std::memset(c_l0c, 0, static_cast<size_t>(m_hw) * n_tile * sizeof(int32_t));
+    }
+    uint32_t n_blocks = n_tile / 16u;
+    uint32_t k_blocks = k_tile / 32u;
+    for (uint32_t kb = 0; kb < k_blocks; ++kb) {
+        for (uint32_t nb = 0; nb < n_blocks; ++nb) {
+            const int8_t* tile_ptr = b_fractal_nz + ((kb * n_blocks + nb) * 16u * 32u);
+            for (uint32_t m = 0; m < m_hw; ++m) {
+                const int8_t* a_row = a_nd + m * a_stride_k + kb * 32u;
+                int32_t* c_row = c_l0c + m * n_tile + nb * 16u;
+                for (uint32_t ni = 0; ni < 16u; ++ni) {
+                    const int8_t* b_row = tile_ptr + ni * 32u;
+                    int32_t acc = 0;
+                    for (uint32_t ki = 0; ki < 32u; ++ki) {
+                        acc += static_cast<int32_t>(a_row[ki]) * static_cast<int32_t>(b_row[ki]);
+                    }
+                    c_row[ni] += acc;
+                }
+            }
+        }
+    }
+}
+
+} // namespace AscendC
+
+#endif // HOST_NATIVE_SIM

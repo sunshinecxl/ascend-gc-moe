@@ -1,0 +1,131 @@
+#include "shmem_workspace.h"
+
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+#if defined(ASCEND_NPU)
+#include "acl/acl.h"
+#include "shmem.h"
+#elif defined(ASCENDC_CPU_DEBUG)
+#include "tikicpulib.h"
+#endif
+
+namespace ascend_gc_moe {
+
+void ShmemWorkspace::InitializeHeaderZero() const {
+    if (!local_base || total_bytes < sizeof(AscendSymmHeader)) {
+        return;
+    }
+    AscendSymmHeader host_hdr{};
+    std::memset(&host_hdr, 0, sizeof(AscendSymmHeader));
+    for (uint32_t r = 0; r < num_ranks && r < MAX_RANKS_910C; ++r) {
+        host_hdr.peer_bases[r] = peer_bases[r];
+    }
+#if defined(ASCEND_NPU)
+    aclError err = aclrtMemcpy(local_base, sizeof(AscendSymmHeader),
+                               &host_hdr, sizeof(AscendSymmHeader),
+                               ACL_MEMCPY_HOST_TO_DEVICE);
+    if (err != ACL_SUCCESS) {
+        throw std::runtime_error("aclrtMemcpy header init failed");
+    }
+    aclshmem_barrier_all();
+#else
+    std::memcpy(local_base, &host_hdr, sizeof(AscendSymmHeader));
+#endif
+}
+
+void ShmemWorkspace::Destroy() {
+    if (!local_base) return;
+#if defined(ASCEND_NPU)
+    aclshmem_barrier_all();
+    aclshmem_free(local_base);
+    if (owns_shmem) {
+        aclshmem_finalize();
+    }
+#elif defined(ASCENDC_CPU_DEBUG)
+    AscendC::GmFree(local_base);
+#else
+    std::free(local_base);
+#endif
+    local_base = nullptr;
+    total_bytes = 0;
+}
+
+std::vector<uint8_t> ShmemGenerateUniqueId() {
+#if defined(ASCEND_NPU)
+    aclshmemx_uniqueid_t uid{};
+    int ret = aclshmemx_get_uniqueid(&uid);
+    if (ret != 0) {
+        throw std::runtime_error("aclshmemx_get_uniqueid failed: " + std::to_string(ret));
+    }
+    std::vector<uint8_t> out(sizeof(aclshmemx_uniqueid_t));
+    std::memcpy(out.data(), &uid, sizeof(aclshmemx_uniqueid_t));
+    return out;
+#else
+    return std::vector<uint8_t>(64, 0);
+#endif
+}
+
+ShmemWorkspace CreateShmemWorkspace(
+    int rank,
+    int world_size,
+    const std::vector<uint8_t>& unique_id_bytes,
+    size_t symm_bytes) {
+    ShmemWorkspace ws;
+    ws.my_pe = static_cast<uint32_t>(rank);
+    ws.num_ranks = static_cast<uint32_t>(world_size);
+    ws.total_bytes = symm_bytes;
+    ws.peer_bases.resize(static_cast<size_t>(world_size), 0);
+
+#if defined(ASCEND_NPU)
+    if (unique_id_bytes.size() != sizeof(aclshmemx_uniqueid_t)) {
+        throw std::runtime_error("Invalid aclshmemx_uniqueid_t byte length");
+    }
+    aclshmemx_uniqueid_t uid{};
+    std::memcpy(&uid, unique_id_bytes.data(), sizeof(aclshmemx_uniqueid_t));
+
+    aclshmemx_init_attr_t attr{};
+    aclshmemx_set_attr_uniqueid_args(rank, world_size, &uid, &attr);
+    attr.local_mem_size = symm_bytes;
+
+    int ret = aclshmemx_init_attr(ACLSHMEMX_BOOTSTRAP_UNIQUEID, &attr);
+    if (ret != 0) {
+        throw std::runtime_error("aclshmemx_init_attr failed: " + std::to_string(ret));
+    }
+    ws.owns_shmem = true;
+
+    void* ptr = aclshmem_malloc(symm_bytes);
+    if (!ptr) {
+        throw std::runtime_error("aclshmem_malloc failed");
+    }
+    ws.local_base = static_cast<uint8_t*>(ptr);
+    aclshmem_barrier_all();
+
+    for (int pe = 0; pe < world_size; ++pe) {
+        void* p = aclshmem_ptr(ws.local_base, pe);
+        if (!p) {
+            throw std::runtime_error("aclshmem_ptr returned null (check single-910C HCCS/UB direct peer mapping)");
+        }
+        ws.peer_bases[pe] = reinterpret_cast<uint64_t>(p);
+    }
+    ws.InitializeHeaderZero();
+#else
+    (void)unique_id_bytes;
+#if defined(ASCENDC_CPU_DEBUG)
+    ws.local_base = static_cast<uint8_t*>(AscendC::GmAlloc(symm_bytes));
+#else
+    void* mem = nullptr;
+    if (posix_memalign(&mem, 512, symm_bytes) != 0 || !mem) {
+        throw std::runtime_error("posix_memalign failed for symm workspace");
+    }
+    ws.local_base = static_cast<uint8_t*>(mem);
+#endif
+    std::memset(ws.local_base, 0, symm_bytes);
+    ws.peer_bases[rank] = reinterpret_cast<uint64_t>(ws.local_base);
+#endif
+    return ws;
+}
+
+} // namespace ascend_gc_moe

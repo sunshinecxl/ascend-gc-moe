@@ -117,7 +117,7 @@ public:
                     AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(FLAG_MID_READY);
 
                     AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FLAG_W2_DONE);
-                    uint32_t sub = AscendC::GetSubBlockIdx();
+                    uint32_t sub = GetMixSubAivId();
                     auto sc_ub = ub_scatter_buf_.Get<uint16_t>();
                     for (uint32_t r = sub; r < valid_m; r += 2u) {
                         __gm__ uint16_t* dst_slot = combine_local +
@@ -196,7 +196,7 @@ public:
 
                 AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FLAG_W2_DONE);
                 // Direct Partial Scatter：组内双 AIV 分工把 BF16 部分和直推到源 Die 的 combine_buf 槽位
-                uint32_t sub = AscendC::GetSubBlockIdx();
+                uint32_t sub = GetMixSubAivId();
                 auto sc_ub = ub_scatter_buf_.Get<uint16_t>();
                 const __gm__ float* exp_w2_sc = w2_routed_scale_ + static_cast<uint64_t>(loc_e) * H;
                 for (uint32_t r = sub; r < valid_m; r += 2u) {
@@ -335,7 +335,7 @@ private:
         __gm__ float* mid_scale,
         uint32_t valid_m,
         uint32_t I) {
-        const uint32_t sub = AscendC::GetSubBlockIdx();
+        const uint32_t sub = GetMixSubAivId();
         const uint32_t n_pairs = I / 16u;
         auto gate_up_ub = ub_vec_a_.Get<float>();
         auto i8_ub = ub_vec_b_.Get<int8_t>();

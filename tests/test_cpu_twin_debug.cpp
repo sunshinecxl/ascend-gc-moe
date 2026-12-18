@@ -474,13 +474,14 @@ int main() {
             assert(c_l0c[col] == ref_g);
             assert(c_l0c[16 + col] == ref_u);
         }
-        std::cout << "[Test 1 PASS] FRACTAL_NZ Gate/Up interleaved layout & Mmad math verified.\n";
+        std::cout << "[Test 1 PASS] FRACTAL_NZ Gate/Up interleaved layout & Mmad math verified." << std::endl;
     }
 
     // =========================================================================
     // Test 2：Mode A（双流）与 Mode B（单根空间切分）逐比特一致性及精度校验
     // =========================================================================
     {
+        std::cout << "[Test 2] Running Mode A & Mode B twin-debug verification..." << std::endl;
 #if defined(ASCENDC_CPU_DEBUG)
         const uint32_t P = 1, E = 4, H = 64, I = 32, k = 2, cap = 32, bm = 16, rcap = 16;
         const std::vector<uint32_t> batch_tokens = {11};
@@ -509,7 +510,7 @@ int main() {
         }
         auto m = CompareAgainstFp32Ref(h_a.y_out, ref);
         std::cout << "[Test 2 PASS] Mode A == Mode B bit-exact! Cosine=" << m.cosine
-                  << ", RelL2=" << m.rel_l2 << ", MaxAbs=" << m.max_abs << "\n";
+                  << ", RelL2=" << m.rel_l2 << ", MaxAbs=" << m.max_abs << std::endl;
         assert(m.cosine >= 0.995 && m.rel_l2 < 0.05);
     }
 
@@ -517,6 +518,7 @@ int main() {
     // Test 3：极小 Token Ring（ring_capacity = 4）回绕反压并发压力测试
     // =========================================================================
     {
+        std::cout << "[Test 3] Running forced ring-wrap (ring_cap=4) backpressure verification..." << std::endl;
 #if defined(ASCENDC_CPU_DEBUG)
         const uint32_t P = 1, E = 4, H = 64, I = 32, k = 4, cap = 32, bm = 16, rcap = 4;
         const std::vector<uint32_t> ring_tokens = {29};
@@ -540,7 +542,7 @@ int main() {
         h.Run(h.StageAndBuildArgs(x_all, x_sc_all, topk_idx_all, topk_w_all), ring_mode);
         auto m = CompareAgainstFp32Ref(h.y_out, ref);
         std::cout << "[Test 3 PASS] Forced Ring-Wrap (ring_cap=4) backpressure passed! Cosine="
-                  << m.cosine << ", RelL2=" << m.rel_l2 << "\n";
+                  << m.cosine << ", RelL2=" << m.rel_l2 << std::endl;
         assert(m.cosine >= 0.995 && m.rel_l2 < 0.05);
     }
 
@@ -548,6 +550,7 @@ int main() {
     // Test 4：零 Host 重置连续 10 次 Parity 翻转重放（HOST_NATIVE_SIM 跑满 16-Die EP16，tikicpulib 跑单 Die）
     // =========================================================================
     {
+        std::cout << "[Test 4] Running 10 zero-host-reset parity replays..." << std::endl;
 #if defined(ASCENDC_CPU_DEBUG)
         const uint32_t P = 1, E = 4, H = 64, I = 32, k = 4, cap = 16, bm = 16, rcap = 16;
         MultiRankHarness h(P, E, H, I, k, cap, bm, rcap, /*shared=*/1, 8, 20, 16, 505);
@@ -598,8 +601,9 @@ int main() {
             if (rep == 0) {
                 first_replay_rank0 = h.y_out[0];
             }
-            std::cout << "  [EP16 Replay " << (rep + 1) << "/10] Cosine=" << m.cosine
-                      << ", RelL2=" << m.rel_l2 << ", Parity=" << hdr0->recv_parity.val << "\n";
+            const char* tag = (P == 1) ? "[Twin-Debug Replay " : "[EP16 Replay ";
+            std::cout << "  " << tag << (rep + 1) << "/10] Cosine=" << m.cosine
+                      << ", RelL2=" << m.rel_l2 << ", Parity=" << hdr0->recv_parity.val << std::endl;
         }
 
         // Repeatability check: re-run Replay 1 pattern at parity=0 after 10 replays -> repeat diff == 0
@@ -609,7 +613,7 @@ int main() {
         GenerateBatchInputs(P, E, H, k, token_schedules[0], 1000u, false, x_all, x_sc_all, topk_idx_all, topk_w_all);
         h.Run(h.StageAndBuildArgs(x_all, x_sc_all, topk_idx_all, topk_w_all), ExecPartitionMode::ModeA_DualStream);
         assert(h.y_out[0] == first_replay_rank0);
-        std::cout << "[Test 4 PASS] 16-Die EP16 x 10 zero-host-reset replays + repeat diff == 0 verified!\n";
+        std::cout << "[Test 4 PASS] EP" << P << " x 10 zero-host-reset replays + repeat diff == 0 verified!" << std::endl;
     }
 
     return 0;

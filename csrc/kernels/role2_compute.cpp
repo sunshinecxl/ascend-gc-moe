@@ -16,7 +16,8 @@ extern "C" __global__ __aicore__ void role2_compute_kernel(
     GM_ADDR w2_shared_scale,
     ascend_gc_moe::AscendGCMoeTiling tiling) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    uint32_t group_id = AscendC::GetBlockIdx();
+    // MIX_AIC_1_2 下 AIV 的 GetBlockIdx() 展开为 [0, 2*comp_groups)，通过 GetMixGroupId 统一映射到物理核组 [0, comp_groups)
+    uint32_t group_id = ascend_gc_moe::GetMixGroupId();
     if (group_id >= tiling.comp_groups) {
         return;
     }

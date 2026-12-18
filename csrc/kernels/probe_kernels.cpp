@@ -21,7 +21,7 @@ __aicore__ static inline void SpinBusyCycles(uint64_t target_ns_or_cycles) {
 
 extern "C" __global__ __aicore__ void probe_comm_kernel(GM_ADDR ws_addr, uint32_t comm_aivs, uint64_t work_cycles) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-    uint32_t cid = AscendC::GetBlockIdx();
+    uint32_t cid = static_cast<uint32_t>(AscendC::GetBlockIdx());
     if (cid >= comm_aivs) return;
     __gm__ ProbeWorkspace* ws = reinterpret_cast<__gm__ ProbeWorkspace*>(ws_addr);
 
@@ -38,7 +38,7 @@ extern "C" __global__ __aicore__ void probe_comm_kernel(GM_ADDR ws_addr, uint32_
 
 extern "C" __global__ __aicore__ void probe_comp_kernel(GM_ADDR ws_addr, uint32_t comp_groups, uint64_t work_cycles) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    uint32_t gid = AscendC::GetBlockIdx();
+    uint32_t gid = ascend_gc_moe::GetMixGroupId();
     if (gid >= comp_groups) return;
     __gm__ ProbeWorkspace* ws = reinterpret_cast<__gm__ ProbeWorkspace*>(ws_addr);
 

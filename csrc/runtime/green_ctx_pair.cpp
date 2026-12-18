@@ -223,6 +223,7 @@ static void RunRankInThread(const LaunchRoleArgs& args, ExecPartitionMode mode) 
             roots.emplace_back([&, cid]() {
                 AscendC::g_sim_ctx.block_idx = cid;
                 AscendC::g_sim_ctx.sub_block_idx = 0;
+                AscendC::g_sim_ctx.sub_block_num = 1;
                 AscendC::g_sim_ctx.is_aic = false;
                 AscendC::g_sim_ctx.group_sync = nullptr;
 
@@ -237,6 +238,7 @@ static void RunRankInThread(const LaunchRoleArgs& args, ExecPartitionMode mode) 
             roots.emplace_back([&, g]() {
                 AscendC::g_sim_ctx.block_idx = g;
                 AscendC::g_sim_ctx.sub_block_idx = 0;
+                AscendC::g_sim_ctx.sub_block_num = 1;
                 AscendC::g_sim_ctx.is_aic = true;
                 AscendC::g_sim_ctx.group_sync = &syncs[g];
 
@@ -250,8 +252,10 @@ static void RunRankInThread(const LaunchRoleArgs& args, ExecPartitionMode mode) 
             });
             for (uint32_t sub = 0; sub < 2u; ++sub) {
                 roots.emplace_back([&, g, sub]() {
-                    AscendC::g_sim_ctx.block_idx = g;
+                    // 严格对齐 CANN MIX_AIC_1_2 语义：AIV 侧 GetBlockIdx() 展开为 g * 2 + sub
+                    AscendC::g_sim_ctx.block_idx = g * 2u + sub;
                     AscendC::g_sim_ctx.sub_block_idx = sub;
+                    AscendC::g_sim_ctx.sub_block_num = 2;
                     AscendC::g_sim_ctx.is_aic = false;
                     AscendC::g_sim_ctx.group_sync = &syncs[g];
 
@@ -279,6 +283,7 @@ static void RunRankInThread(const LaunchRoleArgs& args, ExecPartitionMode mode) 
             threads.emplace_back([&, g, g_comm]() {
                 AscendC::g_sim_ctx.block_idx = g;
                 AscendC::g_sim_ctx.sub_block_idx = 0;
+                AscendC::g_sim_ctx.sub_block_num = 1;
                 AscendC::g_sim_ctx.is_aic = true;
                 AscendC::g_sim_ctx.group_sync = &syncs[g];
                 if (g < g_comm) return; // Idle redundant AIC
@@ -292,8 +297,10 @@ static void RunRankInThread(const LaunchRoleArgs& args, ExecPartitionMode mode) 
             });
             for (uint32_t sub = 0; sub < 2u; ++sub) {
                 threads.emplace_back([&, g, sub, g_comm, comm_aivs]() {
-                    AscendC::g_sim_ctx.block_idx = g;
+                    // 严格对齐 CANN MIX_AIC_1_2 语义：AIV 侧 GetBlockIdx() 展开为 g * 2 + sub
+                    AscendC::g_sim_ctx.block_idx = g * 2u + sub;
                     AscendC::g_sim_ctx.sub_block_idx = sub;
+                    AscendC::g_sim_ctx.sub_block_num = 2;
                     AscendC::g_sim_ctx.is_aic = false;
                     AscendC::g_sim_ctx.group_sync = &syncs[g];
                     if (g < g_comm) {
@@ -322,6 +329,7 @@ static void RunRankInThread(const LaunchRoleArgs& args, ExecPartitionMode mode) 
         fin_threads.emplace_back([&, cid]() {
             AscendC::g_sim_ctx.block_idx = cid;
             AscendC::g_sim_ctx.sub_block_idx = 0;
+            AscendC::g_sim_ctx.sub_block_num = 1;
             AscendC::g_sim_ctx.is_aic = false;
             AscendC::g_sim_ctx.group_sync = nullptr;
 

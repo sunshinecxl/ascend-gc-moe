@@ -190,7 +190,7 @@ extern "C" __global__ __aicore__ void role3_finalize_kernel(
     GM_ADDR y_out_bf16,
     ascend_gc_moe::AscendGCMoeTiling tiling) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-    uint32_t core_id = AscendC::GetBlockIdx();
+    uint32_t core_id = static_cast<uint32_t>(AscendC::GetBlockIdx());
     if (core_id >= tiling.finalize_aivs) {
         return;
     }

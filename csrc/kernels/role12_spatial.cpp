@@ -20,14 +20,15 @@ extern "C" __global__ __aicore__ void role12_spatial_kernel(
     GM_ADDR w2_shared_scale,
     ascend_gc_moe::AscendGCMoeTiling tiling) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    const uint32_t group_id = AscendC::GetBlockIdx();
+    // MIX_AIC_1_2 下 AIV 的 GetBlockIdx() 展开为 [0, 2*total_groups)，通过 GetMixGroupId/GetMixSubAivId 精确还原核组与组内子核号
+    const uint32_t group_id = ascend_gc_moe::GetMixGroupId();
     const uint32_t g_comm = tiling.comm_aivs / 2u;
 
     if (group_id < g_comm) {
         if (ASCEND_IS_AIC) {
             return; // 通信核组中闲置的 Cube 核立即退出
         }
-        uint32_t comm_aiv_id = group_id * 2u + AscendC::GetSubBlockIdx();
+        uint32_t comm_aiv_id = group_id * 2u + ascend_gc_moe::GetMixSubAivId();
         ascend_gc_moe::Role1DispatchDevice role1;
         role1.Init(symm_base, tiling, comm_aiv_id, tiling.comm_aivs);
         role1.Process();

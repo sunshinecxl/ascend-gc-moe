@@ -110,14 +110,16 @@ struct SimCoreGroupSync {
 struct SimCoreCtx {
     uint32_t block_idx = 0;
     uint32_t sub_block_idx = 0;
+    uint32_t sub_block_num = 1;
     bool is_aic = false;
     SimCoreGroupSync* group_sync = nullptr;
 };
 
 inline thread_local SimCoreCtx g_sim_ctx;
 
-inline uint32_t GetBlockIdx() { return g_sim_ctx.block_idx; }
-inline uint32_t GetSubBlockIdx() { return g_sim_ctx.sub_block_idx; }
+inline int64_t GetBlockIdx() { return static_cast<int64_t>(g_sim_ctx.block_idx); }
+inline int64_t GetSubBlockIdx() { return static_cast<int64_t>(g_sim_ctx.sub_block_idx); }
+inline int64_t GetSubBlockNum() { return static_cast<int64_t>(g_sim_ctx.sub_block_num); }
 inline bool SimIsAic() { return g_sim_ctx.is_aic; }
 inline bool SimIsAiv() { return !g_sim_ctx.is_aic; }
 
@@ -331,4 +333,34 @@ inline void MmadFractalNZInt8(int32_t* c_l0c, const int8_t* a_nd, const int8_t* 
 
 #else
 // ASCEND_NPU 或 ASCENDC_CPU_DEBUG 下的纯 Host 编译单元不引入设备头（kernel_operator.h）或本地仿真器符号
+#endif
+
+#if (defined(ASCEND_NPU) && (defined(__AICORE__) || defined(ASCENDC_KERNEL_SOURCE))) || \
+    (defined(ASCENDC_CPU_DEBUG) && defined(ASCENDC_KERNEL_SOURCE)) || \
+    defined(HOST_NATIVE_SIM)
+namespace ascend_gc_moe {
+
+// 在 MIX_AIC_1_2（1 AIC : 2 AIV）混合核组模式下统一获取物理核组编号 [0, blockDim)：
+// CANN Ascend C 在 MIX 模式下 AIC 的 GetBlockIdx() 为 [0, blockDim)，
+// 而 AIV 的 GetBlockIdx() 按 1:2 展开为 [0, 2 * blockDim)，需除以 GetSubBlockNum() (=2) 还原所属核组 ID。
+__aicore__ inline uint32_t GetMixGroupId() {
+    if (ASCEND_IS_AIC) {
+        return static_cast<uint32_t>(AscendC::GetBlockIdx());
+    }
+    int64_t sub_num = AscendC::GetSubBlockNum();
+    uint32_t div = (sub_num > 1) ? static_cast<uint32_t>(sub_num) : 2u;
+    return static_cast<uint32_t>(AscendC::GetBlockIdx()) / div;
+}
+
+// 在 MIX_AIC_1_2 混合核组模式下获取组内 AIV 子核编号（0 或 1）
+__aicore__ inline uint32_t GetMixSubAivId() {
+    if (ASCEND_IS_AIC) {
+        return 0u;
+    }
+    int64_t sub_num = AscendC::GetSubBlockNum();
+    uint32_t div = (sub_num > 1) ? static_cast<uint32_t>(sub_num) : 2u;
+    return static_cast<uint32_t>(AscendC::GetBlockIdx()) % div;
+}
+
+} // namespace ascend_gc_moe
 #endif

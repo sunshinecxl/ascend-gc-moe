@@ -8,7 +8,8 @@
 
 // Ascend-GC-MoE 公共数据结构、硬件边界常量、对称内存布局及无 libm 设备端辅助函数
 
-#if (defined(ASCEND_NPU) || defined(ASCENDC_CPU_DEBUG)) && (defined(__AICORE__) || defined(ASCENDC_KERNEL_SOURCE))
+#if (defined(ASCEND_NPU) && (defined(__AICORE__) || defined(ASCENDC_KERNEL_SOURCE))) || \
+    (defined(ASCENDC_CPU_DEBUG) && defined(ASCENDC_KERNEL_SOURCE))
 #include "kernel_operator.h"
 #else
 // 仅在非 Device Kernel 编译单元（纯 Host CPU/ACL 代码）提供最小宏兜底，避免拉入 kernel_operator.h

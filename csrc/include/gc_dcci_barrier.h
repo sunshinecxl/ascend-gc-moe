@@ -43,12 +43,14 @@ __aicore__ inline void GcDcciInvalid(const __gm__ CachelineSignal* sig) {
 #endif
 }
 
-// 全量 Scalar DCache 刷回（仅在 Token Ring 块写入完毕等低频边界调用）
-__aicore__ inline void GcFlushScalarCache() {
+// 全量 Scalar DCache 刷回（仅在 Token Ring 块写入完毕等低频边界调用；需绑定有效 GM 地址以防 tikicpulib 空指针检查异常）
+__aicore__ inline void GcFlushScalarCache(GM_ADDR valid_gm_addr) {
 #if defined(HOST_NATIVE_SIM)
+    (void)valid_gm_addr;
     std::atomic_thread_fence(std::memory_order_seq_cst);
 #else
     AscendC::GlobalTensor<int64_t> dummy;
+    dummy.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(valid_gm_addr), 8);
     AscendC::DataCacheCleanAndInvalid<int64_t,
         AscendC::CacheLine::ENTIRE_DATA_CACHE,
         AscendC::DcciDst::CACHELINE_OUT>(dummy);
@@ -83,7 +85,7 @@ __aicore__ inline void PartitionSoftBarrier(
     if (num_cores <= 1) {
         return;
     }
-    AscendC::PipeBarrier<AscendC::PIPE_MTE3>();
+    AscendC::PipeBarrier<PIPE_ALL>();
     GcStoreSignal(&bar_slots[core_id], phase);
 
     for (uint32_t peer = 0; peer < num_cores; ++peer) {
@@ -156,6 +158,7 @@ __aicore__ inline void GcCopyGmToUb(
     AscendC::GlobalTensor<T> src_gt;
     src_gt.SetGlobalBuffer(const_cast<__gm__ T*>(src_gm), count);
     AscendC::DataCopy(dst_ub, src_gt, count);
+    AscendC::PipeBarrier<PIPE_ALL>();
 #endif
 }
 
@@ -167,9 +170,11 @@ __aicore__ inline void GcCopyUbToGm(
 #if defined(HOST_NATIVE_SIM)
     std::memcpy(dst_gm, src_ub.GetPhyAddr(), static_cast<size_t>(count) * sizeof(T));
 #else
+    AscendC::PipeBarrier<PIPE_ALL>();
     AscendC::GlobalTensor<T> dst_gt;
     dst_gt.SetGlobalBuffer(dst_gm, count);
     AscendC::DataCopy(dst_gt, src_ub, count);
+    AscendC::PipeBarrier<PIPE_ALL>();
 #endif
 }
 

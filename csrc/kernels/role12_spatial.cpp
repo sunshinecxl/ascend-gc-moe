@@ -2,7 +2,9 @@
 // 依赖昇腾 1 Block == 1 物理核组映射 + TPipe::InitBuffer 运行时独立片上空间隔离。
 // 其中 group_id < g_comm 对应的 AIV 承担 Role 1 通信任务（冗余 AIC 立即返回释放），
 // 其余 comp_groups 承担 Role 2 计算与 Direct Partial Scatter 任务。
-#define ASCENDC_KERNEL_SOURCE
+#ifndef ASCENDC_KERNEL_SOURCE
+#define ASCENDC_KERNEL_SOURCE 1
+#endif
 #include "role1_dispatch_impl.h"
 #include "role2_compute_impl.h"
 

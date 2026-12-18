@@ -5,7 +5,8 @@
 
 #include "gc_common.h"
 
-#if (defined(ASCEND_NPU) || defined(ASCENDC_CPU_DEBUG)) && (defined(__AICORE__) || defined(ASCENDC_KERNEL_SOURCE))
+#if (defined(ASCEND_NPU) && (defined(__AICORE__) || defined(ASCENDC_KERNEL_SOURCE))) || \
+    (defined(ASCENDC_CPU_DEBUG) && defined(ASCENDC_KERNEL_SOURCE))
 
 #include "kernel_operator.h"
 #ifndef KERNEL_TASK_TYPE_DEFAULT
@@ -15,7 +16,7 @@
 #include "shmem.h"
 #endif
 
-#else // HOST_NATIVE_SIM（或仅声明不引入设备头文件的 Host 仿真分支）
+#elif defined(HOST_NATIVE_SIM) // 零依赖本地多线程仿真分支
 
 #include <atomic>
 #include <cassert>
@@ -29,6 +30,18 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+
+// 与 CANN 8.5.2 stub_fun.h / CCE 内置定义保持一致：pipe_t 位于全局命名空间
+enum pipe_t : int {
+    PIPE_S = 0,
+    PIPE_V = 1,
+    PIPE_M = 2,
+    PIPE_MTE1 = 3,
+    PIPE_MTE2 = 4,
+    PIPE_MTE3 = 5,
+    PIPE_ALL = 6,
+    PIPE_FIX = 10
+};
 
 namespace AscendC {
 
@@ -48,14 +61,6 @@ enum class CacheLine : uint8_t { SINGLE_CACHE_LINE = 0, ENTIRE_DATA_CACHE = 1 };
 enum class DcciDst : uint8_t { CACHELINE_OUT = 0 };
 enum class RoundMode : uint8_t { CAST_NONE = 0, CAST_RINT = 1, CAST_ROUND = 2 };
 
-struct PipeTag {};
-static constexpr int PIPE_MTE1 = 1;
-static constexpr int PIPE_MTE2 = 2;
-static constexpr int PIPE_MTE3 = 3;
-static constexpr int PIPE_M = 4;
-static constexpr int PIPE_V = 5;
-static constexpr int PIPE_FIX = 6;
-static constexpr int PIPE_S = 7;
 static constexpr int CFG_ROW_MAJOR = 0;
 static constexpr int CFG_NZ = 1;
 
@@ -125,12 +130,13 @@ inline uint64_t GetSystemCycle() {
 #define ASCEND_IS_AIC (AscendC::SimIsAic())
 #define ASCEND_IS_AIV (AscendC::SimIsAiv())
 
-template <int PIPE>
+template <pipe_t PIPE>
 inline void PipeBarrier() {
+    (void)PIPE;
     std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
-template <int MODE, int PIPE>
+template <unsigned char MODE, pipe_t PIPE>
 inline void CrossCoreSetFlag(uint16_t flag_id) {
     (void)MODE;
     (void)PIPE;
@@ -140,7 +146,7 @@ inline void CrossCoreSetFlag(uint16_t flag_id) {
     }
 }
 
-template <int MODE, int PIPE = PIPE_MTE2>
+template <unsigned char MODE, pipe_t PIPE = PIPE_MTE2>
 inline void CrossCoreWaitFlag(uint16_t flag_id) {
     (void)MODE;
     (void)PIPE;
@@ -323,4 +329,6 @@ inline void MmadFractalNZInt8(int32_t* c_l0c, const int8_t* a_nd, const int8_t* 
 
 } // namespace AscendC
 
-#endif // HOST_NATIVE_SIM
+#else
+// ASCEND_NPU 或 ASCENDC_CPU_DEBUG 下的纯 Host 编译单元不引入设备头（kernel_operator.h）或本地仿真器符号
+#endif

@@ -81,7 +81,7 @@ public:
                     }
                 }
             }
-            AscendC::PipeBarrier<AscendC::PIPE_MTE3>();
+            AscendC::PipeBarrier<PIPE_ALL>();
 
             // 向各目标 Die 的双缓冲接收矩阵写回 (src_offset << 32 | count)
             for (uint32_t e = 0; e < E; ++e) {
@@ -111,6 +111,8 @@ public:
             }
             return;
         }
+        // Tag-1 同步完成后刷回/失效 Scalar DCache，保证对等节点路由元数据可见
+        GcFlushScalarCache(symm_base_);
 
         // 步骤 3：在本地构建逻辑计算块描述符队列（comm_id == 0 生成后唤醒 Role 2）
         __gm__ LogicalBlockDesc* descs = reinterpret_cast<__gm__ LogicalBlockDesc*>(symm_base_ + tiling_.off_logical_descs);
@@ -132,12 +134,13 @@ public:
                     n_blocks++;
                 }
             }
-            AscendC::PipeBarrier<AscendC::PIPE_MTE3>();
+            AscendC::PipeBarrier<PIPE_ALL>();
             GcStoreSignal(&hdr->total_logical_blocks, (epoch << 32) | static_cast<int64_t>(n_blocks));
         }
 
         // 步骤 4：局部软栅栏同步通信分区全体 AIV，确保均已看到最新 logical_descs 与 total_logical_blocks
         PartitionSoftBarrier(hdr->dispatch_soft_bar, comm_id_, num_comm_aivs_, epoch * 2 + 1);
+        GcFlushScalarCache(symm_base_);
 
         const uint32_t n_blocks = static_cast<uint32_t>(GcLoadSignal(&hdr->total_logical_blocks) & 0xFFFFFFFFLL);
         __gm__ int8_t* ring_x = reinterpret_cast<__gm__ int8_t*>(symm_base_ + tiling_.off_ring_x);
@@ -229,8 +232,8 @@ public:
                 }
             }
 
-            AscendC::PipeBarrier<AscendC::PIPE_MTE3>();
-            GcFlushScalarCache();
+            AscendC::PipeBarrier<PIPE_ALL>();
+            GcFlushScalarCache(symm_base_);
             GcStoreSignal(&hdr->l1_full_count[ring_slot], static_cast<int64_t>(ring_gen + 1));
         }
     }

@@ -1,7 +1,7 @@
 // 昇腾 910C Green Context 等价资源分区、Fork-Join 流图管理与本地仿真执行器接口
 #pragma once
 
-#include "../include/ascendc_compat.h"
+#include "../include/gc_common.h"
 #include <cstdint>
 #include <string>
 #include <unordered_map>

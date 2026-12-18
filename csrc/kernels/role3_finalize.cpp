@@ -31,6 +31,8 @@ public:
         __gm__ AscendSymmHeader* hdr = GetLocalHeader(symm_base_);
         const uint32_t parity = static_cast<uint32_t>(GcLoadSignal(&hdr->recv_parity) & 1LL);
         const int64_t epoch = GcLoadSignal(&hdr->role3_epoch) + 1;
+        // 多轮零 Host 重置重放前失效 Scalar DCache，防止读取上一轮遗留的 topk_idx 脏缓存
+        GcFlushScalarCache(symm_base_);
 
         const uint32_t P = tiling_.num_ranks;
         const uint32_t my_pe = tiling_.my_pe;

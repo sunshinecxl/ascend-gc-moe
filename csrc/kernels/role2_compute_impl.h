@@ -100,23 +100,23 @@ public:
 
                 if (ASCEND_IS_AIC) {
                     RunCubeW1(x_block, w1_shared_nz_, 0, w1_i32_out, valid_m, m_hw, H, I);
-                    AscendC::PipeBarrier<AscendC::PIPE_FIX>();
-                    AscendC::CrossCoreSetFlag<0x2, AscendC::PIPE_FIX>(FLAG_W1_DONE);
+                    AscendC::PipeBarrier<PIPE_ALL>();
+                    AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(FLAG_W1_DONE);
 
-                    AscendC::CrossCoreWaitFlag<0x2, AscendC::PIPE_MTE2>(FLAG_MID_READY);
+                    AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FLAG_MID_READY);
                     RunCubeW2(mid_int8, w2_shared_nz_, 0, w2_i32_out, valid_m, m_hw, H, I);
-                    AscendC::PipeBarrier<AscendC::PIPE_FIX>();
-                    AscendC::CrossCoreSetFlag<0x2, AscendC::PIPE_FIX>(FLAG_W2_DONE);
+                    AscendC::PipeBarrier<PIPE_ALL>();
+                    AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(FLAG_W2_DONE);
 
-                    AscendC::CrossCoreWaitFlag<0x2, AscendC::PIPE_MTE2>(FLAG_SCATTER_DONE);
+                    AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FLAG_SCATTER_DONE);
                 } else {
-                    AscendC::CrossCoreWaitFlag<0x2, AscendC::PIPE_MTE2>(FLAG_W1_DONE);
+                    AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FLAG_W1_DONE);
                     RunAivSwiGLURequant(w1_i32_out, x_sc_block, w1_shared_scale_, nullptr,
                                         mid_int8, mid_scale, valid_m, I);
-                    AscendC::PipeBarrier<AscendC::PIPE_MTE3>();
-                    AscendC::CrossCoreSetFlag<0x2, AscendC::PIPE_MTE3>(FLAG_MID_READY);
+                    AscendC::PipeBarrier<PIPE_ALL>();
+                    AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(FLAG_MID_READY);
 
-                    AscendC::CrossCoreWaitFlag<0x2, AscendC::PIPE_MTE2>(FLAG_W2_DONE);
+                    AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FLAG_W2_DONE);
                     uint32_t sub = AscendC::GetSubBlockIdx();
                     auto sc_ub = ub_scatter_buf_.Get<uint16_t>();
                     for (uint32_t r = sub; r < valid_m; r += 2u) {
@@ -124,11 +124,11 @@ public:
                             (static_cast<uint64_t>(t0 + r) * combine_slots + k) * H;
                         DequantW2RowToUbBf16(sc_ub, w2_i32_out + static_cast<uint64_t>(r) * H,
                                              mid_scale[r], w2_shared_scale_, H);
-                        AscendC::PipeBarrier<AscendC::PIPE_V>();
+                        AscendC::PipeBarrier<PIPE_ALL>();
                         GcCopyUbToGm(dst_slot, sc_ub, H);
                     }
-                    AscendC::PipeBarrier<AscendC::PIPE_MTE3>();
-                    AscendC::CrossCoreSetFlag<0x2, AscendC::PIPE_MTE3>(FLAG_SCATTER_DONE);
+                    AscendC::PipeBarrier<PIPE_ALL>();
+                    AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(FLAG_SCATTER_DONE);
                 }
             }
         }
@@ -158,6 +158,7 @@ public:
             while (GcLoadSignal(&hdr->l1_full_count[ring_slot]) < static_cast<int64_t>(ring_gen + 1u)) {
                 GcSpinPause();
             }
+            GcFlushScalarCache(symm_base_);
 
             LogicalBlockDesc desc = descs[logical_idx];
             uint32_t loc_e = static_cast<uint32_t>(desc.local_expert);
@@ -172,28 +173,28 @@ public:
 
             if (ASCEND_IS_AIC) {
                 RunCubeW1(x_block, w1_routed_nz_, loc_e, w1_i32_out, valid_m, m_hw, H, I);
-                AscendC::PipeBarrier<AscendC::PIPE_FIX>();
-                AscendC::CrossCoreSetFlag<0x2, AscendC::PIPE_FIX>(FLAG_W1_DONE);
+                AscendC::PipeBarrier<PIPE_ALL>();
+                AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(FLAG_W1_DONE);
 
-                AscendC::CrossCoreWaitFlag<0x2, AscendC::PIPE_MTE2>(FLAG_MID_READY);
+                AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FLAG_MID_READY);
                 RunCubeW2(mid_int8, w2_routed_nz_, loc_e, w2_i32_out, valid_m, m_hw, H, I);
-                AscendC::PipeBarrier<AscendC::PIPE_FIX>();
-                AscendC::CrossCoreSetFlag<0x2, AscendC::PIPE_FIX>(FLAG_W2_DONE);
+                AscendC::PipeBarrier<PIPE_ALL>();
+                AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(FLAG_W2_DONE);
 
-                AscendC::CrossCoreWaitFlag<0x2, AscendC::PIPE_MTE2>(FLAG_SCATTER_DONE);
+                AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FLAG_SCATTER_DONE);
                 // 必须在两个 AIV 都完成 Scatter 读取 ring_meta 后，才允许释放 Token Ring 槽位，
                 // 否则环形队列回绕时 Role 1 会提前覆盖尚未被 AIV 读完的源端定位元数据。
                 GcStoreSignal(&hdr->l1_empty_count[ring_slot], static_cast<int64_t>(ring_gen + 1u));
             } else {
-                AscendC::CrossCoreWaitFlag<0x2, AscendC::PIPE_MTE2>(FLAG_W1_DONE);
+                AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FLAG_W1_DONE);
 
                 const __gm__ float* exp_w1_sc = w1_routed_scale_ + static_cast<uint64_t>(loc_e) * (2u * I);
                 RunAivSwiGLURequant(w1_i32_out, x_sc_block, exp_w1_sc, meta_block,
                                     mid_int8, mid_scale, valid_m, I);
-                AscendC::PipeBarrier<AscendC::PIPE_MTE3>();
-                AscendC::CrossCoreSetFlag<0x2, AscendC::PIPE_MTE3>(FLAG_MID_READY);
+                AscendC::PipeBarrier<PIPE_ALL>();
+                AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(FLAG_MID_READY);
 
-                AscendC::CrossCoreWaitFlag<0x2, AscendC::PIPE_MTE2>(FLAG_W2_DONE);
+                AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FLAG_W2_DONE);
                 // Direct Partial Scatter：组内双 AIV 分工把 BF16 部分和直推到源 Die 的 combine_buf 槽位
                 uint32_t sub = AscendC::GetSubBlockIdx();
                 auto sc_ub = ub_scatter_buf_.Get<uint16_t>();
@@ -206,15 +207,15 @@ public:
                              static_cast<uint64_t>(m.topk_slot)) * H * sizeof(uint16_t);
                         DequantW2RowToUbBf16(sc_ub, w2_i32_out + static_cast<uint64_t>(r) * H,
                                              mid_scale[r], exp_w2_sc, H);
-                        AscendC::PipeBarrier<AscendC::PIPE_V>();
+                        AscendC::PipeBarrier<PIPE_ALL>();
                         GcRemoteScatterFromUb(hdr, static_cast<uint32_t>(m.src_pe), dst_off, sc_ub, H);
                     }
                 }
 #if defined(ASCEND_NPU) && defined(USE_ACLSHMEM_DEVICE_API)
                 aclshmem_quiet();
 #endif
-                AscendC::PipeBarrier<AscendC::PIPE_MTE3>();
-                AscendC::CrossCoreSetFlag<0x2, AscendC::PIPE_MTE3>(FLAG_SCATTER_DONE);
+                AscendC::PipeBarrier<PIPE_ALL>();
+                AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(FLAG_SCATTER_DONE);
             }
         }
     }
@@ -263,7 +264,7 @@ private:
                         c_l0c.GetPhyAddr(), a_l1.GetPhyAddr(), b_l1.GetPhyAddr(),
                         m_tile, 32u, k_step, k_step, !first_k);
 #else
-                    AscendC::PipeBarrier<AscendC::PIPE_MTE2>();
+                    AscendC::PipeBarrier<PIPE_ALL>();
                     auto a_l0a = l0a_buf_.Get<int8_t>();
                     auto b_l0b = l0b_buf_.Get<int8_t>();
                     AscendC::LoadData2DParams load_a{};
@@ -282,7 +283,7 @@ private:
                     load_b.ifTranspose = false;
                     AscendC::LoadData(b_l0b, b_l1, load_b);
 
-                    AscendC::PipeBarrier<AscendC::PIPE_MTE1>();
+                    AscendC::PipeBarrier<PIPE_ALL>();
                     AscendC::MmadParams mp{};
                     mp.m = m_tile;
                     mp.n = 32u;
@@ -290,6 +291,8 @@ private:
                     mp.cmatrixInitVal = first_k;
                     mp.isBias = false;
                     AscendC::Mmad(c_l0c, a_l0a, b_l0b, mp);
+                    // 防止下一轮 k0 迭代的 LoadData 在 PIPE_M 完成前覆盖 L0A/L0B
+                    AscendC::PipeBarrier<PIPE_ALL>();
 #endif
                     first_k = false;
                 }
@@ -303,7 +306,7 @@ private:
                     }
                 }
 #else
-                AscendC::PipeBarrier<AscendC::PIPE_M>();
+                AscendC::PipeBarrier<PIPE_ALL>();
                 AscendC::GlobalTensor<int32_t> dst_gt;
                 // FixPipe 将 L0C 中的 INT32 累加结果做随路 NZ2ND 写回 L2 暂存区，随后由 AIV 执行反量化与 SwiGLU
                 dst_gt.SetGlobalBuffer(w1_i32_out +
@@ -317,6 +320,7 @@ private:
                 fp.srcNdStride = 0;
                 fp.dstNdStride = 0;
                 AscendC::Fixpipe<int32_t, int32_t, AscendC::CFG_ROW_MAJOR>(dst_gt, c_l0c, fp);
+                AscendC::PipeBarrier<PIPE_ALL>();
 #endif
             }
         }
@@ -335,6 +339,9 @@ private:
         const uint32_t n_pairs = I / 16u;
         auto gate_up_ub = ub_vec_a_.Get<float>();
         auto i8_ub = ub_vec_b_.Get<int8_t>();
+        // 复用当前阶段空闲的 ub_scatter_buf_（32KB）通过 PIPE_MTE2 分片搬运 w1_i32_out，彻底规避 Scalar DCache 脏缓存
+        auto w1_ub = ub_scatter_buf_.Get<int32_t>();
+        constexpr uint32_t kPairsChunk = 128u; // 128 * 32 * 4B = 16KB << 32KB ub_scatter_buf_
 
         for (uint32_t r = sub; r < valid_m; r += 2u) {
             float asc = x_sc_block[r];
@@ -342,20 +349,26 @@ private:
             const __gm__ int32_t* src_row = w1_i32_out + static_cast<uint64_t>(r) * (2u * I);
             __gm__ int8_t* dst_row = mid_int8 + static_cast<uint64_t>(r) * I;
 
-            // 第一遍：AIV 反量化 INT32 * x_scale[r] * w1_scale[col]，计算 SwiGLU * route_weight 并归约绝对最大值
+            // 第一遍：通过 GcCopyGmToUb(PIPE_MTE2) 读取 W1 INT32 输出，反量化后计算 SwiGLU * route_weight 并归约绝对最大值
             float amax = 1e-10f;
-            for (uint32_t np = 0; np < n_pairs; ++np) {
-                const __gm__ int32_t* pair_ptr = src_row + np * 32u;
-                const __gm__ float* wsc_pair = exp_w1_scale + np * 32u;
-                for (uint32_t c = 0; c < 16u; ++c) {
-                    float g = static_cast<float>(pair_ptr[c]) * asc * wsc_pair[c];
-                    float u = static_cast<float>(pair_ptr[16u + c]) * asc * wsc_pair[16u + c];
-                    float sig = 1.0f / (1.0f + DeviceExpF(-g));
-                    float val = (g * sig) * u * route_w;
-                    uint32_t idx = np * 16u + c;
-                    gate_up_ub.SetValue(idx, val);
-                    float av = val < 0.0f ? -val : val;
-                    if (av > amax) amax = av;
+            for (uint32_t np0 = 0; np0 < n_pairs; np0 += kPairsChunk) {
+                uint32_t np_cnt = n_pairs - np0;
+                if (np_cnt > kPairsChunk) np_cnt = kPairsChunk;
+                GcCopyGmToUb(w1_ub, src_row + np0 * 32u, np_cnt * 32u);
+                for (uint32_t lp = 0; lp < np_cnt; ++lp) {
+                    uint32_t np = np0 + lp;
+                    uint32_t ub_off = lp * 32u;
+                    const __gm__ float* wsc_pair = exp_w1_scale + np * 32u;
+                    for (uint32_t c = 0; c < 16u; ++c) {
+                        float g = static_cast<float>(w1_ub.GetValue(ub_off + c)) * asc * wsc_pair[c];
+                        float u = static_cast<float>(w1_ub.GetValue(ub_off + 16u + c)) * asc * wsc_pair[16u + c];
+                        float sig = 1.0f / (1.0f + DeviceExpF(-g));
+                        float val = (g * sig) * u * route_w;
+                        uint32_t idx = np * 16u + c;
+                        gate_up_ub.SetValue(idx, val);
+                        float av = val < 0.0f ? -val : val;
+                        if (av > amax) amax = av;
+                    }
                 }
             }
 
@@ -385,7 +398,7 @@ private:
             uint32_t ch = H - h0;
             if (ch > kChunk) ch = kChunk;
             GcCopyGmToUb(i32_ub, w2_row_i32 + h0, ch);
-            AscendC::PipeBarrier<AscendC::PIPE_MTE2>();
+            AscendC::PipeBarrier<PIPE_ALL>();
             for (uint32_t c = 0; c < ch; ++c) {
                 float val = static_cast<float>(i32_ub.GetValue(c)) * row_mid_scale * exp_w2_scale[h0 + c];
                 dst_bf16_ub.SetValue(h0 + c, FloatToBF16Rint(val));
@@ -432,7 +445,7 @@ private:
                         c_l0c.GetPhyAddr(), a_l1.GetPhyAddr(), b_l1.GetPhyAddr(),
                         m_tile, 32u, k_step, k_step, !first_k);
 #else
-                    AscendC::PipeBarrier<AscendC::PIPE_MTE2>();
+                    AscendC::PipeBarrier<PIPE_ALL>();
                     auto a_l0a = l0a_buf_.Get<int8_t>();
                     auto b_l0b = l0b_buf_.Get<int8_t>();
                     AscendC::LoadData2DParams load_a{};
@@ -451,7 +464,7 @@ private:
                     load_b.ifTranspose = false;
                     AscendC::LoadData(b_l0b, b_l1, load_b);
 
-                    AscendC::PipeBarrier<AscendC::PIPE_MTE1>();
+                    AscendC::PipeBarrier<PIPE_ALL>();
                     AscendC::MmadParams mp{};
                     mp.m = m_tile;
                     mp.n = 32u;
@@ -459,6 +472,8 @@ private:
                     mp.cmatrixInitVal = first_k;
                     mp.isBias = false;
                     AscendC::Mmad(c_l0c, a_l0a, b_l0b, mp);
+                    // 防止下一轮 k0 迭代的 LoadData 在 PIPE_M 完成前覆盖 L0A/L0B
+                    AscendC::PipeBarrier<PIPE_ALL>();
 #endif
                     first_k = false;
                 }
@@ -472,7 +487,7 @@ private:
                     }
                 }
 #else
-                AscendC::PipeBarrier<AscendC::PIPE_M>();
+                AscendC::PipeBarrier<PIPE_ALL>();
                 AscendC::GlobalTensor<int32_t> dst_gt;
                 dst_gt.SetGlobalBuffer(w2_i32_out + static_cast<uint64_t>(m0) * H + hp * 32u, m_tile * H);
                 AscendC::FixpipeParamsV220 fp{};
@@ -484,6 +499,7 @@ private:
                 fp.srcNdStride = 0;
                 fp.dstNdStride = 0;
                 AscendC::Fixpipe<int32_t, int32_t, AscendC::CFG_ROW_MAJOR>(dst_gt, c_l0c, fp);
+                AscendC::PipeBarrier<PIPE_ALL>();
 #endif
             }
         }

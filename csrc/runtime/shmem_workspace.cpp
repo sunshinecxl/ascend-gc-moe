@@ -1,17 +1,18 @@
 // cann-shmem 对称内存初始化、全对等直接映射表构建与跨运行态生命周期管理实现
+#if defined(ASCEND_NPU)
+#include "acl/acl.h"
+#include "shmem.h"
+#elif defined(ASCENDC_CPU_DEBUG)
+// 优先引入 tikicpulib.h，确保 __gm__ / GM_ADDR 等设备宏先于 gc_common.h 完成定义
+#include "tikicpulib.h"
+#endif
+
 #include "shmem_workspace.h"
 
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
-
-#if defined(ASCEND_NPU)
-#include "acl/acl.h"
-#include "shmem.h"
-#elif defined(ASCENDC_CPU_DEBUG)
-#include "tikicpulib.h"
-#endif
 
 namespace ascend_gc_moe {
 

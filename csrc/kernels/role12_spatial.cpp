@@ -18,8 +18,9 @@ extern "C" __global__ __aicore__ void role12_spatial_kernel(
     GM_ADDR w2_shared_nz,
     GM_ADDR w1_shared_scale,
     GM_ADDR w2_shared_scale,
-    ascend_gc_moe::AscendGCMoeTiling tiling) {
+    GM_ADDR tiling_gm) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    ascend_gc_moe::AscendGCMoeTiling tiling = ascend_gc_moe::LoadTilingFromGm(tiling_gm);
     // MIX_AIC_1_2 下 AIV 的 GetBlockIdx() 展开为 [0, 2*total_groups)，通过 GetMixGroupId/GetMixSubAivId 精确还原核组与组内子核号
     const uint32_t group_id = ascend_gc_moe::GetMixGroupId();
     const uint32_t g_comm = tiling.comm_aivs / 2u;

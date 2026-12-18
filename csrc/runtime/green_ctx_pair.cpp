@@ -1,6 +1,7 @@
 // 昇腾 910C Green Context 双流分区管理、aclgraph 图捕获重放与多线程仿真执行器实现
 #include "green_ctx_pair.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -90,6 +91,13 @@ void AscendGreenContextPair::Init(int32_t device_id, uint32_t requested_comm_gro
 
     CheckAcl(aclrtCreateEventWithFlag(&ev_fork, ACL_EVENT_SYNC), "Create ev_fork failed");
     CheckAcl(aclrtCreateEventWithFlag(&ev_disp_done, ACL_EVENT_SYNC), "Create ev_disp_done failed");
+    CheckAcl(aclrtCreateEventWithFlag(&ev_comp_done, ACL_EVENT_SYNC), "Create ev_comp_done failed");
+
+    // 预分配 Eager 态 Tiling 环形缓冲区（Host 锁页 + Device 固定槽位），杜绝异步拷贝读取栈变量
+    CheckAcl(aclrtMalloc(&eager_tiling_dev_ring_, kEagerTilingSlots * kTilingSlotStride, ACL_MEM_MALLOC_HUGE_FIRST),
+             "aclrtMalloc eager_tiling_dev_ring failed");
+    CheckAcl(aclrtMallocHost(&eager_tiling_host_ring_, kEagerTilingSlots * kTilingSlotStride),
+             "aclrtMallocHost eager_tiling_host_ring failed");
     initialized = true;
 }
 
@@ -98,32 +106,44 @@ void AscendGreenContextPair::Destroy() {
         return;
     }
     for (auto& kv : graph_cache_) {
-        if (kv.second != nullptr) {
-            aclmdlRIDestroy(kv.second);
+        if (kv.second.graph != nullptr) {
+            aclmdlRIDestroy(kv.second.graph);
+        }
+        if (kv.second.dev_tiling != nullptr) {
+            aclrtFree(kv.second.dev_tiling);
         }
     }
     graph_cache_.clear();
+    if (eager_tiling_dev_ring_) aclrtFree(eager_tiling_dev_ring_);
+    if (eager_tiling_host_ring_) aclrtFreeHost(eager_tiling_host_ring_);
+    eager_tiling_dev_ring_ = nullptr;
+    eager_tiling_host_ring_ = nullptr;
     if (ev_fork) aclrtDestroyEvent(ev_fork);
     if (ev_disp_done) aclrtDestroyEvent(ev_disp_done);
+    if (ev_comp_done) aclrtDestroyEvent(ev_comp_done);
     if (comm_stream) aclrtDestroyStream(comm_stream);
     if (comp_stream) aclrtDestroyStream(comp_stream);
     comm_stream = comp_stream = nullptr;
-    ev_fork = ev_disp_done = nullptr;
+    ev_fork = ev_disp_done = ev_comp_done = nullptr;
     initialized = false;
 }
 
-void AscendGreenContextPair::LaunchEager(const LaunchRoleArgs& args, ExecPartitionMode mode, aclrtStream root_stream) {
+void AscendGreenContextPair::LaunchEager(
+    const LaunchRoleArgs& args, GM_ADDR tiling_gm, ExecPartitionMode mode, aclrtStream root_stream) {
     if (mode == ExecPartitionMode::ModeA_DualStream) {
-        // 从调用方 root_stream 分叉同步到通信流 comm_stream
+        // 从调用方 root_stream 分叉同步到通信流 comm_stream 与计算流 comp_stream（保证前置 copy_in 已完成）
         CheckAcl(aclrtRecordEvent(ev_fork, root_stream), "Record ev_fork failed");
-        CheckAcl(aclrtStreamWaitEvent(comm_stream, ev_fork), "Wait ev_fork failed");
+        CheckAcl(aclrtStreamWaitEvent(comm_stream, ev_fork), "Wait ev_fork on comm_stream failed");
+        if (root_stream != comp_stream) {
+            CheckAcl(aclrtStreamWaitEvent(comp_stream, ev_fork), "Wait ev_fork on comp_stream failed");
+        }
 
         // 严格入队序约束：必须先将有界任务 Role 1 排入 comm_stream，再将轮询任务 Role 2 排入 comp_stream，
         // 避免 Role 2 抢先占满 FFTS 调度队列导致 Role 1 无法启动而死锁。
         {
             ScopedStreamResGuard guard(comm_stream);
             ACLRT_LAUNCH_KERNEL(role1_dispatch_kernel)(
-                comm_aivs, comm_stream, args.symm_base, args.tiling);
+                comm_aivs, comm_stream, args.symm_base, tiling_gm);
         }
         CheckAcl(aclrtRecordEvent(ev_disp_done, comm_stream), "Record ev_disp_done failed");
 
@@ -133,21 +153,20 @@ void AscendGreenContextPair::LaunchEager(const LaunchRoleArgs& args, ExecPartiti
                 comp_aics, comp_stream, args.symm_base,
                 args.w1_routed_nz, args.w2_routed_nz, args.w1_routed_scale, args.w2_routed_scale,
                 args.w1_shared_nz, args.w2_shared_nz, args.w1_shared_scale, args.w2_shared_scale,
-                args.tiling);
+                tiling_gm);
+        }
+        if (root_stream != comp_stream) {
+            CheckAcl(aclrtRecordEvent(ev_comp_done, comp_stream), "Record ev_comp_done failed");
         }
 
-        // 在 root_stream 上汇合 Role 1 与 Role 2，随后下发 Role 3 收尾与 Combine 归约
+        // 在 root_stream 上汇合 Role 1 与 Role 2，随后直接在 root_stream 上下发 Role 3 收尾与 Combine 归约
         CheckAcl(aclrtStreamWaitEvent(root_stream, ev_disp_done), "Wait ev_disp_done failed");
         if (root_stream != comp_stream) {
-            CheckAcl(aclrtRecordEvent(ev_fork, comp_stream), "Record comp done failed");
-            CheckAcl(aclrtStreamWaitEvent(root_stream, ev_fork), "Wait comp done failed");
+            CheckAcl(aclrtStreamWaitEvent(root_stream, ev_comp_done), "Wait ev_comp_done failed");
         }
-        {
-            ScopedStreamResGuard guard(comp_stream);
-            ACLRT_LAUNCH_KERNEL(role3_finalize_kernel)(
-                args.tiling.finalize_aivs, root_stream,
-                args.symm_base, args.y_out_bf16, args.tiling);
-        }
+        ACLRT_LAUNCH_KERNEL(role3_finalize_kernel)(
+            args.tiling.finalize_aivs, root_stream,
+            args.symm_base, args.y_out_bf16, tiling_gm);
     } else {
         // Mode B：单根空间切分保底路径，在 root_stream 上顺序下发混合核组算子与 Role 3
         uint32_t total_groups = g_comm + comp_aics;
@@ -155,19 +174,32 @@ void AscendGreenContextPair::LaunchEager(const LaunchRoleArgs& args, ExecPartiti
             total_groups, root_stream, args.symm_base,
             args.w1_routed_nz, args.w2_routed_nz, args.w1_routed_scale, args.w2_routed_scale,
             args.w1_shared_nz, args.w2_shared_nz, args.w1_shared_scale, args.w2_shared_scale,
-            args.tiling);
+            tiling_gm);
         ACLRT_LAUNCH_KERNEL(role3_finalize_kernel)(
             args.tiling.finalize_aivs, root_stream,
-            args.symm_base, args.y_out_bf16, args.tiling);
+            args.symm_base, args.y_out_bf16, tiling_gm);
     }
+}
+
+void AscendGreenContextPair::StageEagerTilingAndLaunch(
+    const LaunchRoleArgs& args, ExecPartitionMode mode, aclrtStream root_stream) {
+    uint32_t slot = (eager_tiling_cursor_++) & (kEagerTilingSlots - 1u);
+    uint8_t* host_slot = static_cast<uint8_t*>(eager_tiling_host_ring_) + slot * kTilingSlotStride;
+    GM_ADDR dev_slot = static_cast<GM_ADDR>(eager_tiling_dev_ring_) + slot * kTilingSlotStride;
+    std::memcpy(host_slot, &args.tiling, sizeof(AscendGCMoeTiling));
+    CheckAcl(aclrtMemcpyAsync(dev_slot, sizeof(AscendGCMoeTiling),
+                              host_slot, sizeof(AscendGCMoeTiling),
+                              ACL_MEMCPY_HOST_TO_DEVICE, root_stream),
+             "aclrtMemcpyAsync eager tiling failed");
+    LaunchEager(args, dev_slot, mode, root_stream);
 }
 
 void AscendGreenContextPair::Execute(const LaunchRoleArgs& args, aclrtStream caller_stream, bool use_graph) {
     ExecPartitionMode mode = GetConfiguredPartitionMode();
     aclrtStream exec_stream = (caller_stream != nullptr) ? caller_stream : comp_stream;
 
-    if (!use_graph) {
-        LaunchEager(args, mode, exec_stream);
+    if (!use_graph || graph_capture_disabled_) {
+        StageEagerTilingAndLaunch(args, mode, exec_stream);
         return;
     }
 
@@ -183,22 +215,49 @@ void AscendGreenContextPair::Execute(const LaunchRoleArgs& args, aclrtStream cal
 
     auto it = graph_cache_.find(key);
     if (it == graph_cache_.end()) {
+        // 每个 GraphCacheKey 绑定一份不可变常驻 Device Tiling，保证 aclgraph 多次重放地址固定且安全
+        void* dev_tiling = nullptr;
+        CheckAcl(aclrtMalloc(&dev_tiling, kTilingSlotStride, ACL_MEM_MALLOC_HUGE_FIRST),
+                 "aclrtMalloc graph tiling failed");
+        CheckAcl(aclrtMemcpy(dev_tiling, sizeof(AscendGCMoeTiling),
+                             &args.tiling, sizeof(AscendGCMoeTiling),
+                             ACL_MEMCPY_HOST_TO_DEVICE),
+                 "aclrtMemcpy graph tiling failed");
+
+        const char* strict_env = std::getenv("GC_MOE_STRICT_ACLGRAPH");
+        bool strict_graph = (strict_env != nullptr && std::strcmp(strict_env, "1") == 0);
+
         aclmdlRI graph = nullptr;
-        CheckAcl(aclmdlRICaptureBegin(exec_stream, ACL_MODEL_RI_CAPTURE_MODE_GLOBAL),
-                 "aclmdlRICaptureBegin failed");
-        LaunchEager(args, mode, exec_stream);
-        CheckAcl(aclmdlRICaptureEnd(exec_stream, &graph), "aclmdlRICaptureEnd failed");
-        it = graph_cache_.emplace(key, graph).first;
+        aclError cap_err = aclmdlRICaptureBegin(exec_stream, ACL_MODEL_RI_CAPTURE_MODE_RELAXED);
+        if (cap_err == ACL_SUCCESS) {
+            LaunchEager(args, static_cast<GM_ADDR>(dev_tiling), mode, exec_stream);
+            cap_err = aclmdlRICaptureEnd(exec_stream, &graph);
+        }
+
+        if (cap_err != ACL_SUCCESS || graph == nullptr) {
+            aclrtFree(dev_tiling);
+            if (strict_graph) {
+                CheckAcl(cap_err != ACL_SUCCESS ? cap_err : ACL_ERROR_INVALID_PARAM, "aclgraph capture failed");
+            }
+            graph_capture_disabled_ = true;
+            std::fprintf(stderr,
+                         "[Ascend-GC-MoE] aclgraph capture unavailable (aclError=%d), falling back to eager mode.\n",
+                         static_cast<int>(cap_err));
+            StageEagerTilingAndLaunch(args, mode, exec_stream);
+            return;
+        }
+        it = graph_cache_.emplace(key, GraphCacheEntry{graph, dev_tiling}).first;
     }
-    CheckAcl(aclmdlRIExecuteAsync(it->second, exec_stream), "aclmdlRIExecuteAsync failed");
+    CheckAcl(aclmdlRIExecuteAsync(it->second.graph, exec_stream), "aclmdlRIExecuteAsync failed");
 }
 
 #elif defined(HOST_NATIVE_SIM)
 
 static void RunRankInThread(const LaunchRoleArgs& args, ExecPartitionMode mode) {
-    const uint32_t comm_aivs = args.tiling.comm_aivs;
-    const uint32_t comp_groups = args.tiling.comp_groups;
-    const uint32_t finalize_aivs = args.tiling.finalize_aivs;
+    const AscendGCMoeTiling tiling = (args.tiling_gm != nullptr) ? LoadTilingFromGm(args.tiling_gm) : args.tiling;
+    const uint32_t comm_aivs = tiling.comm_aivs;
+    const uint32_t comp_groups = tiling.comp_groups;
+    const uint32_t finalize_aivs = tiling.finalize_aivs;
 
     if (mode == ExecPartitionMode::ModeA_DualStream) {
         // 并发模拟：Stream A 通信线程组（comm AIV）与 Stream B 计算核组线程（comp_groups * [1 AIC + 2 AIV]）
@@ -216,7 +275,7 @@ static void RunRankInThread(const LaunchRoleArgs& args, ExecPartitionMode mode) 
                 AscendC::g_sim_ctx.group_sync = nullptr;
 
                 Role1DispatchDevice op;
-                op.Init(args.symm_base, args.tiling, cid, comm_aivs);
+                op.Init(args.symm_base, tiling, cid, comm_aivs);
                 op.Process();
             });
         }
@@ -235,7 +294,7 @@ static void RunRankInThread(const LaunchRoleArgs& args, ExecPartitionMode mode) 
                         args.w1_routed_scale, args.w2_routed_scale,
                         args.w1_shared_nz, args.w2_shared_nz,
                         args.w1_shared_scale, args.w2_shared_scale,
-                        args.tiling, g, comp_groups);
+                        tiling, g, comp_groups);
                 op.Process();
             });
             for (uint32_t sub = 0; sub < 2u; ++sub) {
@@ -252,7 +311,7 @@ static void RunRankInThread(const LaunchRoleArgs& args, ExecPartitionMode mode) 
                             args.w1_routed_scale, args.w2_routed_scale,
                             args.w1_shared_nz, args.w2_shared_nz,
                             args.w1_shared_scale, args.w2_shared_scale,
-                            args.tiling, g, comp_groups);
+                            tiling, g, comp_groups);
                     op.Process();
                 });
             }
@@ -280,7 +339,7 @@ static void RunRankInThread(const LaunchRoleArgs& args, ExecPartitionMode mode) 
                         args.w1_routed_scale, args.w2_routed_scale,
                         args.w1_shared_nz, args.w2_shared_nz,
                         args.w1_shared_scale, args.w2_shared_scale,
-                        args.tiling, g - g_comm, comp_groups);
+                        tiling, g - g_comm, comp_groups);
                 op.Process();
             });
             for (uint32_t sub = 0; sub < 2u; ++sub) {
@@ -293,7 +352,7 @@ static void RunRankInThread(const LaunchRoleArgs& args, ExecPartitionMode mode) 
                     AscendC::g_sim_ctx.group_sync = &syncs[g];
                     if (g < g_comm) {
                         Role1DispatchDevice op;
-                        op.Init(args.symm_base, args.tiling, g * 2u + sub, comm_aivs);
+                        op.Init(args.symm_base, tiling, g * 2u + sub, comm_aivs);
                         op.Process();
                     } else {
                         Role2ComputeDevice op;
@@ -301,7 +360,7 @@ static void RunRankInThread(const LaunchRoleArgs& args, ExecPartitionMode mode) 
                                 args.w1_routed_scale, args.w2_routed_scale,
                                 args.w1_shared_nz, args.w2_shared_nz,
                                 args.w1_shared_scale, args.w2_shared_scale,
-                                args.tiling, g - g_comm, comp_groups);
+                                tiling, g - g_comm, comp_groups);
                         op.Process();
                     }
                 });
@@ -322,7 +381,7 @@ static void RunRankInThread(const LaunchRoleArgs& args, ExecPartitionMode mode) 
             AscendC::g_sim_ctx.group_sync = nullptr;
 
             Role3FinalizeDevice op;
-            op.Init(args.symm_base, args.y_out_bf16, args.tiling, cid, finalize_aivs);
+            op.Init(args.symm_base, args.y_out_bf16, tiling, cid, finalize_aivs);
             op.Process();
         });
     }

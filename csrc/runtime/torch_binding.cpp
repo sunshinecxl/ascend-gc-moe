@@ -1,5 +1,6 @@
 // PyTorch / torch_npu Pybind11 扩展绑定：暴露对称堆管理、NZ 预打包与 w8a8_gc_moe 算子下发接口
 #include <torch/extension.h>
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -62,7 +63,20 @@ std::shared_ptr<PyWorkspaceHolder> PyCreateWorkspace(
     std::string raw = uid_bytes;
     std::vector<uint8_t> uid_vec(raw.begin(), raw.end());
 
-    uint32_t comp_groups = ASCEND_910C_AIC_PER_DIE - comm_groups;
+    // 动态探测当前 NPU 物理核数（如 Ascend910_9362 为 20 AIC/40 AIV，9382/9392 为 24 AIC/48 AIV）
+    uint32_t total_aic = ASCEND_910C_AIC_PER_DIE;
+#if defined(ASCEND_NPU)
+    int32_t cur_dev = 0;
+    if (aclrtGetDevice(&cur_dev) == ACL_SUCCESS) {
+        uint32_t queried_aic = 0;
+        if (aclrtGetDeviceResLimit(cur_dev, ACL_RT_DEV_RES_CUBE_CORE, &queried_aic) == ACL_SUCCESS &&
+            queried_aic > comm_groups) {
+            total_aic = queried_aic;
+        }
+    }
+#endif
+    TORCH_CHECK(total_aic > comm_groups, "comm_groups must be smaller than total_aic on current NPU");
+    uint32_t comp_groups = total_aic - comm_groups;
     auto layout = AscendSymmLayout::Compute(
         static_cast<uint32_t>(world_size), num_experts, capacity, topk,
         hidden, intermediate, max_block_m, ring_capacity, num_shared_experts, comp_groups);
@@ -160,13 +174,16 @@ void PyLaunchW8A8GcMoe(
         args.w1_shared_scale = static_cast<GM_ADDR>(w1_shared_scale->data_ptr());
         args.w2_shared_scale = static_cast<GM_ADDR>(w2_shared_scale->data_ptr());
     }
+    auto& pair = GetThreadLocalGreenPair(dev_id, holder->comm_groups);
+    TORCH_CHECK(pair.comp_aics <= holder->comp_groups,
+                "Active comp_aics exceeds workspace comp_groups");
+    uint32_t finalize_aivs = std::min<uint32_t>(36u, pair.total_aiv);
     holder->layout.FillTiling(
         args.tiling, holder->ws.num_ranks, holder->ws.my_pe, holder->num_experts,
         T, holder->capacity, holder->topk, holder->hidden, holder->intermediate,
         bm, holder->ring_capacity, holder->num_shared_experts,
-        holder->comm_groups * 2u, holder->comp_groups, 36u, 5000000000ULL);
+        pair.comm_aivs, pair.comp_aics, finalize_aivs, 5000000000ULL);
 
-    auto& pair = GetThreadLocalGreenPair(dev_id, holder->comm_groups);
     pair.Execute(args, stream, use_aclgraph);
 #else
     (void)holder; (void)y_bf16; (void)x_int8; (void)x_scale;

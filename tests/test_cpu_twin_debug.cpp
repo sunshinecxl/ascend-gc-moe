@@ -23,21 +23,21 @@ inline void SetCpuKernelModeMix() {
 }
 } // namespace
 extern "C" __global__ __aicore__ void role1_dispatch_kernel(
-    GM_ADDR symm_base, ascend_gc_moe::AscendGCMoeTiling tiling);
+    GM_ADDR symm_base, GM_ADDR tiling_gm);
 extern "C" __global__ __aicore__ void role2_compute_kernel(
     GM_ADDR symm_base, GM_ADDR w1_routed_nz, GM_ADDR w2_routed_nz,
     GM_ADDR w1_routed_scale, GM_ADDR w2_routed_scale,
     GM_ADDR w1_shared_nz, GM_ADDR w2_shared_nz,
     GM_ADDR w1_shared_scale, GM_ADDR w2_shared_scale,
-    ascend_gc_moe::AscendGCMoeTiling tiling);
+    GM_ADDR tiling_gm);
 extern "C" __global__ __aicore__ void role12_spatial_kernel(
     GM_ADDR symm_base, GM_ADDR w1_routed_nz, GM_ADDR w2_routed_nz,
     GM_ADDR w1_routed_scale, GM_ADDR w2_routed_scale,
     GM_ADDR w1_shared_nz, GM_ADDR w2_shared_nz,
     GM_ADDR w1_shared_scale, GM_ADDR w2_shared_scale,
-    ascend_gc_moe::AscendGCMoeTiling tiling);
+    GM_ADDR tiling_gm);
 extern "C" __global__ __aicore__ void role3_finalize_kernel(
-    GM_ADDR symm_base, GM_ADDR y_out_bf16, ascend_gc_moe::AscendGCMoeTiling tiling);
+    GM_ADDR symm_base, GM_ADDR y_out_bf16, GM_ADDR tiling_gm);
 #endif
 
 #include <cassert>
@@ -357,6 +357,8 @@ struct MultiRankHarness {
 #endif
             layout.FillTiling(args[r].tiling, P, r, E, T, capacity, k, H, I,
                               block_m, ring_cap, has_shared, comm_aivs, comp_groups, finalize_aivs, 0);
+            args[r].tiling_gm = base + layout.off_tiling;
+            std::memcpy(args[r].tiling_gm, &args[r].tiling, sizeof(AscendGCMoeTiling));
         }
         return args;
     }
@@ -368,7 +370,7 @@ struct MultiRankHarness {
         if (mode == ExecPartitionMode::ModeA_DualStream) {
             for (uint32_t r = 0; r < P; ++r) {
                 SetCpuKernelModeAiv();
-                ICPU_RUN_KF(role1_dispatch_kernel, args[r].tiling.comm_aivs, args[r].symm_base, args[r].tiling);
+                ICPU_RUN_KF(role1_dispatch_kernel, args[r].tiling.comm_aivs, args[r].symm_base, args[r].tiling_gm);
             }
             for (uint32_t r = 0; r < P; ++r) {
                 SetCpuKernelModeMix();
@@ -376,7 +378,7 @@ struct MultiRankHarness {
                             args[r].w1_routed_nz, args[r].w2_routed_nz,
                             args[r].w1_routed_scale, args[r].w2_routed_scale,
                             args[r].w1_shared_nz, args[r].w2_shared_nz,
-                            args[r].w1_shared_scale, args[r].w2_shared_scale, args[r].tiling);
+                            args[r].w1_shared_scale, args[r].w2_shared_scale, args[r].tiling_gm);
             }
         } else {
             for (uint32_t r = 0; r < P; ++r) {
@@ -386,13 +388,13 @@ struct MultiRankHarness {
                             args[r].w1_routed_nz, args[r].w2_routed_nz,
                             args[r].w1_routed_scale, args[r].w2_routed_scale,
                             args[r].w1_shared_nz, args[r].w2_shared_nz,
-                            args[r].w1_shared_scale, args[r].w2_shared_scale, args[r].tiling);
+                            args[r].w1_shared_scale, args[r].w2_shared_scale, args[r].tiling_gm);
             }
         }
         for (uint32_t r = 0; r < P; ++r) {
             SetCpuKernelModeAiv();
             ICPU_RUN_KF(role3_finalize_kernel, args[r].tiling.finalize_aivs,
-                        args[r].symm_base, args[r].y_out_bf16, args[r].tiling);
+                        args[r].symm_base, args[r].y_out_bf16, args[r].tiling_gm);
             uint32_t T = args[r].tiling.tokens_this_rank;
             if (T > 0) {
                 std::memcpy(y_out[r].data(), y_out_gm[r], static_cast<size_t>(T) * H * sizeof(uint16_t));

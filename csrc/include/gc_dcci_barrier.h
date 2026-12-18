@@ -57,6 +57,57 @@ __aicore__ inline void GcFlushScalarCache(GM_ADDR valid_gm_addr) {
 #endif
 }
 
+// 从 Global Memory 逐字段读取 Tiling 参数：先按 64B 缓存行执行 DCCI Invalid 防止 Scalar DCache 残留旧值，
+// 避免在 Kernel 签名中直接按值传递自定义 C++ 结构体（bisheng aclrtlaunch_triple_chevrons_func.h 不识别命名空间类型）
+__aicore__ inline AscendGCMoeTiling LoadTilingFromGm(GM_ADDR tiling_gm) {
+#if !defined(HOST_NATIVE_SIM)
+    for (uint32_t off = 0; off < static_cast<uint32_t>(sizeof(AscendGCMoeTiling)); off += 64u) {
+        GcDcciInvalid(reinterpret_cast<const __gm__ CachelineSignal*>(tiling_gm + off));
+    }
+#else
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+    const __gm__ AscendGCMoeTiling* src = reinterpret_cast<const __gm__ AscendGCMoeTiling*>(tiling_gm);
+    AscendGCMoeTiling t{};
+    t.num_ranks = src->num_ranks;
+    t.my_pe = src->my_pe;
+    t.num_experts = src->num_experts;
+    t.local_experts = src->local_experts;
+    t.tokens_this_rank = src->tokens_this_rank;
+    t.capacity = src->capacity;
+    t.topk = src->topk;
+    t.hidden = src->hidden;
+    t.intermediate = src->intermediate;
+    t.block_m = src->block_m;
+    t.ring_capacity = src->ring_capacity;
+    t.num_shared_experts = src->num_shared_experts;
+    t.comm_aivs = src->comm_aivs;
+    t.comp_groups = src->comp_groups;
+    t.finalize_aivs = src->finalize_aivs;
+    t.reserved_pad = src->reserved_pad;
+    t.timeout_cycles = src->timeout_cycles;
+    t.off_input_x = src->off_input_x;
+    t.off_input_scale = src->off_input_scale;
+    t.off_topk_idx = src->off_topk_idx;
+    t.off_topk_weights = src->off_topk_weights;
+    t.off_outgoing_x[0] = src->off_outgoing_x[0];
+    t.off_outgoing_x[1] = src->off_outgoing_x[1];
+    t.off_outgoing_scale[0] = src->off_outgoing_scale[0];
+    t.off_outgoing_scale[1] = src->off_outgoing_scale[1];
+    t.off_outgoing_meta[0] = src->off_outgoing_meta[0];
+    t.off_outgoing_meta[1] = src->off_outgoing_meta[1];
+    t.off_logical_descs = src->off_logical_descs;
+    t.off_ring_x = src->off_ring_x;
+    t.off_ring_scale = src->off_ring_scale;
+    t.off_ring_meta = src->off_ring_meta;
+    t.off_l2_workspace = src->off_l2_workspace;
+    t.off_combine_buf[0] = src->off_combine_buf[0];
+    t.off_combine_buf[1] = src->off_combine_buf[1];
+    t.l2_group_stride_bytes = src->l2_group_stride_bytes;
+    t.total_symm_bytes = src->total_symm_bytes;
+    return t;
+}
+
 __aicore__ inline void GcStoreSignal(__gm__ CachelineSignal* sig, int64_t v) {
 #if defined(HOST_NATIVE_SIM)
     __atomic_store_n(&sig->val, v, __ATOMIC_RELEASE);

@@ -40,6 +40,10 @@ if [[ -z "${SHMEM_HOME:-}" && -n "${SHMEM_HOME_PATH:-}" ]]; then
 fi
 
 BUILD_DIR="${ROOT}/build_npu"
+# 默认清理旧的 build_npu，防止 ascendc.cmake ExternalProject 与 auto_gen 残留状态干扰增量构建
+if [[ "${KEEP_BUILD_NPU:-0}" != "1" ]]; then
+  rm -rf "${BUILD_DIR}"
+fi
 mkdir -p "${BUILD_DIR}"
 cd "${BUILD_DIR}"
 

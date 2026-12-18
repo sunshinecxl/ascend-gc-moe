@@ -72,7 +72,12 @@ def build_extensions():
     for sub in ("lib", "lib64"):
         if (build_npu_dir / sub).exists():
             kernel_lib_dirs.append(str(build_npu_dir / sub))
-    for kpattern in ("libgc_moe_kernels.a", "libgc_moe_kernels.so"):
+    for kpattern in (
+        "libgc_moe_aiv_kernels.a",
+        "libgc_moe_aiv_kernels.so",
+        "libgc_moe_mix_kernels.a",
+        "libgc_moe_mix_kernels.so",
+    ):
         for found in build_npu_dir.rglob(kpattern):
             parent = str(found.parent)
             if parent not in kernel_lib_dirs:
@@ -86,9 +91,38 @@ def build_extensions():
 
     torch_npu_dir = Path(torch_npu.__file__).resolve().parent
     libs = ["ascendcl", "runtime"]
-    if (Path(ascend_home) / "lib64" / "libascendc_runtime.so").exists():
+    if (
+        (Path(ascend_home) / "lib64" / "libascendc_runtime.so").exists()
+        or (Path(ascend_home) / "runtime" / "lib64" / "libascendc_runtime.so").exists()
+    ):
         libs.append("ascendc_runtime")
-    libs.extend([shmem_lib_name, "gc_moe_kernels", "torch_npu"])
+    libs.extend([shmem_lib_name, "gc_moe_aiv_kernels", "gc_moe_mix_kernels", "torch_npu"])
+
+    extra_inc_dirs = [
+        str(ROOT / "csrc" / "include"),
+        str(ROOT / "csrc" / "kernels"),
+        str(ROOT / "csrc" / "runtime"),
+        f"{ascend_home}/include",
+        str(shmem_inc_dir),
+        str(torch_npu_dir / "include"),
+        *generated_inc_dirs,
+    ]
+    if (Path(ascend_home) / "runtime" / "include").exists():
+        extra_inc_dirs.append(f"{ascend_home}/runtime/include")
+
+    extra_lib_dirs = [
+        f"{ascend_home}/lib64",
+        str(shmem_lib_dir),
+        str(torch_npu_dir / "lib"),
+        *kernel_lib_dirs,
+    ]
+    extra_link_args = [
+        f"-Wl,-rpath,{shmem_lib_dir}",
+        f"-Wl,-rpath,{ascend_home}/lib64",
+    ]
+    if (Path(ascend_home) / "runtime" / "lib64").exists():
+        extra_lib_dirs.append(f"{ascend_home}/runtime/lib64")
+        extra_link_args.append(f"-Wl,-rpath,{ascend_home}/runtime/lib64")
 
     return [
         CppExtension(
@@ -99,27 +133,11 @@ def build_extensions():
                 "csrc/runtime/shmem_workspace.cpp",
                 "csrc/kernels/weight_prepack.cpp",
             ],
-            include_dirs=[
-                str(ROOT / "csrc" / "include"),
-                str(ROOT / "csrc" / "kernels"),
-                str(ROOT / "csrc" / "runtime"),
-                f"{ascend_home}/include",
-                str(shmem_inc_dir),
-                str(torch_npu_dir / "include"),
-                *generated_inc_dirs,
-            ],
-            library_dirs=[
-                f"{ascend_home}/lib64",
-                str(shmem_lib_dir),
-                str(torch_npu_dir / "lib"),
-                *kernel_lib_dirs,
-            ],
+            include_dirs=extra_inc_dirs,
+            library_dirs=extra_lib_dirs,
             libraries=libs,
             extra_compile_args=["-std=c++17", "-O3", "-DASCEND_NPU"],
-            extra_link_args=[
-                f"-Wl,-rpath,{shmem_lib_dir}",
-                f"-Wl,-rpath,{ascend_home}/lib64",
-            ],
+            extra_link_args=extra_link_args,
         )
     ]
 

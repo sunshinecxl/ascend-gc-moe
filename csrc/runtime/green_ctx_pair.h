@@ -30,6 +30,7 @@ struct LaunchRoleArgs {
     GM_ADDR w2_shared_nz = nullptr;
     GM_ADDR w1_shared_scale = nullptr;
     GM_ADDR w2_shared_scale = nullptr;
+    GM_ADDR tiling_gm = nullptr; // 指向 Global Memory 中 64B 对齐的 AscendGCMoeTiling 缓冲
     AscendGCMoeTiling tiling{};
 };
 
@@ -90,6 +91,11 @@ struct GraphCacheKeyHash {
     }
 };
 
+struct GraphCacheEntry {
+    aclmdlRI graph = nullptr;
+    void* dev_tiling = nullptr;
+};
+
 // 管理单 Die 上的 Green Context 等价通信流（Stream A）与计算流（Stream B）及 aclgraph 缓存
 class AscendGreenContextPair {
 public:
@@ -97,6 +103,7 @@ public:
     aclrtStream comp_stream = nullptr;
     aclrtEvent ev_fork = nullptr;
     aclrtEvent ev_disp_done = nullptr;
+    aclrtEvent ev_comp_done = nullptr;
 
     uint32_t total_aic = 24;
     uint32_t total_aiv = 48;
@@ -112,8 +119,17 @@ public:
     void Execute(const LaunchRoleArgs& args, aclrtStream caller_stream, bool use_graph = true);
 
 private:
-    std::unordered_map<GraphCacheKey, aclmdlRI, GraphCacheKeyHash> graph_cache_;
-    void LaunchEager(const LaunchRoleArgs& args, ExecPartitionMode mode, aclrtStream root_stream);
+    static constexpr uint32_t kEagerTilingSlots = 64;
+    static constexpr size_t kTilingSlotStride = 512;
+
+    void* eager_tiling_dev_ring_ = nullptr;
+    void* eager_tiling_host_ring_ = nullptr;
+    uint32_t eager_tiling_cursor_ = 0;
+    bool graph_capture_disabled_ = false;
+    std::unordered_map<GraphCacheKey, GraphCacheEntry, GraphCacheKeyHash> graph_cache_;
+
+    void LaunchEager(const LaunchRoleArgs& args, GM_ADDR tiling_gm, ExecPartitionMode mode, aclrtStream root_stream);
+    void StageEagerTilingAndLaunch(const LaunchRoleArgs& args, ExecPartitionMode mode, aclrtStream root_stream);
 };
 
 #elif defined(HOST_NATIVE_SIM)

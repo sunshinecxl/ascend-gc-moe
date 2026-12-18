@@ -198,6 +198,10 @@ macro(ascend_gc_add_kernel_lib target_name)
     else()
         message(FATAL_ERROR "Neither ascendc_library nor ascendc_add_library is available from ascendc.cmake")
     endif()
+    # 修复 CANN 8.5.2 ascendc.cmake 在 -j 并行下 <target>_merge_obj 可能早于 <target>_host 安装完成触发的竞态失败
+    if(TARGET ${target_name}_merge_obj AND TARGET ${target_name}_host)
+        add_dependencies(${target_name}_merge_obj ${target_name}_host)
+    endif()
 endmacro()
 
 macro(ascend_gc_kernel_defs target_name)
@@ -458,28 +462,40 @@ elseif(RUN_MODE STREQUAL "npu")
         find_package(ASC REQUIRED)
     endif()
 
-    ascend_gc_add_kernel_lib(gc_moe_kernels
+    # 按 KERNEL_TYPE_AIV_ONLY 与 KERNEL_TYPE_MIX_AIC_1_2 同质拆分 NPU 静态库目标，
+    # 防止异构核型混编导致 CANN ascendc_pack_kernel / merge_obj 打包失败
+    ascend_gc_add_kernel_lib(gc_moe_aiv_kernels
         csrc/kernels/role1_dispatch.cpp
-        csrc/kernels/role2_compute.cpp
-        csrc/kernels/role12_spatial.cpp
         csrc/kernels/role3_finalize.cpp
     )
-    if(USE_ACLSHMEM_DEVICE_API)
-        ascend_gc_kernel_defs(gc_moe_kernels ASCEND_NPU USE_ACLSHMEM_DEVICE_API ASCENDC_KERNEL_SOURCE)
-        ascend_gc_kernel_incs(gc_moe_kernels "${ACLSHMEM_INCLUDE_DIR}")
-    else()
-        ascend_gc_kernel_defs(gc_moe_kernels ASCEND_NPU ASCENDC_KERNEL_SOURCE)
-    endif()
+    ascend_gc_add_kernel_lib(gc_moe_mix_kernels
+        csrc/kernels/role2_compute.cpp
+        csrc/kernels/role12_spatial.cpp
+    )
+    foreach(_moe_klib gc_moe_aiv_kernels gc_moe_mix_kernels)
+        if(USE_ACLSHMEM_DEVICE_API)
+            ascend_gc_kernel_defs(${_moe_klib} ASCEND_NPU USE_ACLSHMEM_DEVICE_API ASCENDC_KERNEL_SOURCE)
+            ascend_gc_kernel_incs(${_moe_klib} "${ACLSHMEM_INCLUDE_DIR}")
+        else()
+            ascend_gc_kernel_defs(${_moe_klib} ASCEND_NPU ASCENDC_KERNEL_SOURCE)
+        endif()
+    endforeach()
 
-    ascend_gc_add_kernel_lib(probe_kernels
+    ascend_gc_add_kernel_lib(probe_comm_kernels
         csrc/kernels/probe_kernels.cpp
+    )
+    ascend_gc_kernel_defs(probe_comm_kernels ASCEND_NPU ASCENDC_KERNEL_SOURCE)
+
+    ascend_gc_add_kernel_lib(probe_comp_kernels
         csrc/kernels/probe_comp_kernel.cpp
     )
-    ascend_gc_kernel_defs(probe_kernels ASCEND_NPU ASCENDC_KERNEL_SOURCE)
+    ascend_gc_kernel_defs(probe_comp_kernels ASCEND_NPU ASCENDC_KERNEL_SOURCE)
 
     add_executable(probe_green_context_npu tests/probe_green_context.cpp)
     target_compile_definitions(probe_green_context_npu PRIVATE ASCEND_NPU)
     target_include_directories(probe_green_context_npu PRIVATE
+        ${CMAKE_BINARY_DIR}/include/probe_comm_kernels
+        ${CMAKE_BINARY_DIR}/include/probe_comp_kernels
         ${ASCEND_HOME_PATH}/include
         ${ASCEND_HOME_PATH}/runtime/include
     )
@@ -487,5 +503,5 @@ elseif(RUN_MODE STREQUAL "npu")
         ${ASCEND_HOME_PATH}/lib64
         ${ASCEND_HOME_PATH}/runtime/lib64
     )
-    target_link_libraries(probe_green_context_npu PRIVATE probe_kernels ascendcl runtime pthread)
+    target_link_libraries(probe_green_context_npu PRIVATE probe_comm_kernels probe_comp_kernels ascendcl runtime pthread)
 endif()

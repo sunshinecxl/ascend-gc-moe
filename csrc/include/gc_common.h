@@ -69,7 +69,7 @@ struct alignas(16) RoutedTokenMeta {
 };
 static_assert(sizeof(RoutedTokenMeta) == 16, "RoutedTokenMeta must be 16 bytes");
 
-// 核函数共享的 Tiling 与对称内存字节偏移参数（64B 对齐按值传入 Kernel）
+// 核函数共享的 Tiling 与对称内存字节偏移参数（64B 对齐存于 Global Memory，通过 GM_ADDR 传入 Kernel）
 struct alignas(64) AscendGCMoeTiling {
     uint32_t num_ranks;
     uint32_t my_pe;
@@ -106,6 +106,7 @@ struct alignas(64) AscendGCMoeTiling {
     uint64_t l2_group_stride_bytes;
     uint64_t total_symm_bytes;
 };
+static_assert(sizeof(AscendGCMoeTiling) % 64 == 0, "AscendGCMoeTiling size must be a multiple of 64B cachelines");
 
 // 对称堆顶部控制头（512B 对齐），包含 PGAS 对等基址表及全部 64B 隔离的软栅栏/双缓冲信号
 struct alignas(512) AscendSymmHeader {
@@ -250,6 +251,7 @@ inline uint32_t ChooseHeuristicBlockM(uint32_t tokens_per_rank, uint32_t num_ran
 // 统一计算单个对称堆内部所有区域的 512B 对齐字节偏移（Host/Device/Python 共用单一事实源）
 struct AscendSymmLayout {
     uint64_t off_header = 0;
+    uint64_t off_tiling = 0;
     uint64_t off_input_x = 0;
     uint64_t off_input_scale = 0;
     uint64_t off_topk_idx = 0;
@@ -282,6 +284,7 @@ struct AscendSymmLayout {
         };
 
         layout.off_header = alloc(sizeof(AscendSymmHeader), 512);
+        layout.off_tiling = alloc(sizeof(AscendGCMoeTiling), 512);
         layout.off_input_x = alloc(static_cast<size_t>(capacity) * hidden * sizeof(int8_t));
         layout.off_input_scale = alloc(static_cast<size_t>(capacity) * sizeof(float));
         layout.off_topk_idx = alloc(static_cast<size_t>(capacity) * topk * sizeof(int32_t));

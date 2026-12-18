@@ -6,8 +6,9 @@
 
 extern "C" __global__ __aicore__ void role1_dispatch_kernel(
     GM_ADDR symm_base,
-    ascend_gc_moe::AscendGCMoeTiling tiling) {
+    GM_ADDR tiling_gm) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    ascend_gc_moe::AscendGCMoeTiling tiling = ascend_gc_moe::LoadTilingFromGm(tiling_gm);
     uint32_t comm_id = static_cast<uint32_t>(AscendC::GetBlockIdx());
     if (comm_id >= tiling.comm_aivs) {
         return;

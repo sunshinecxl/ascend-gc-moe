@@ -16,6 +16,7 @@ echo "=== [1/3] Compiling Stage-0 Green Context Probe (HOST_NATIVE_SIM) with ${C
   -I"${ROOT}/csrc/include" \
   "${ROOT}/tests/probe_green_context.cpp" \
   "${ROOT}/csrc/kernels/probe_kernels.cpp" \
+  "${ROOT}/csrc/kernels/probe_comp_kernel.cpp" \
   -o "${OUT}/probe_green_context"
 
 echo "=== [2/3] Compiling Multi-Die DaVinci Simulator Test Suite (HOST_NATIVE_SIM) ==="

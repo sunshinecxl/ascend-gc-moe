@@ -224,6 +224,7 @@ if(RUN_MODE STREQUAL "sim")
     add_executable(probe_green_context
         tests/probe_green_context.cpp
         csrc/kernels/probe_kernels.cpp
+        csrc/kernels/probe_comp_kernel.cpp
     )
     add_executable(test_cpu_twin_debug
         tests/test_cpu_twin_debug.cpp
@@ -236,7 +237,10 @@ elseif(RUN_MODE STREQUAL "cpu")
     message(STATUS ">>> Building ascend_gc_moe in CANN 8.5.2 ASCENDC_CPU_DEBUG mode <<<")
     ascend_gc_resolve_cann_paths()
 
-    set(_probe_kernel_srcs csrc/kernels/probe_kernels.cpp)
+    set(_probe_kernel_srcs
+        csrc/kernels/probe_kernels.cpp
+        csrc/kernels/probe_comp_kernel.cpp
+    )
     set(_moe_kernel_srcs
         csrc/kernels/role1_dispatch.cpp
         csrc/kernels/role2_compute.cpp
@@ -469,6 +473,7 @@ elseif(RUN_MODE STREQUAL "npu")
 
     ascend_gc_add_kernel_lib(probe_kernels
         csrc/kernels/probe_kernels.cpp
+        csrc/kernels/probe_comp_kernel.cpp
     )
     ascend_gc_kernel_defs(probe_kernels ASCEND_NPU ASCENDC_KERNEL_SOURCE)
 

@@ -5,8 +5,7 @@
 
 #include "gc_common.h"
 
-#if (defined(ASCEND_NPU) && (defined(__AICORE__) || defined(ASCENDC_KERNEL_SOURCE))) || \
-    (defined(ASCENDC_CPU_DEBUG) && defined(ASCENDC_KERNEL_SOURCE))
+#if !defined(HOST_NATIVE_SIM) && (defined(ASCENDC_KERNEL_SOURCE) || defined(__CCE_AICORE__))
 
 #include "kernel_operator.h"
 #ifndef KERNEL_TASK_TYPE_DEFAULT
@@ -342,9 +341,7 @@ inline void MmadFractalNZInt8(int32_t* c_l0c, const int8_t* a_nd, const int8_t* 
 // ASCEND_NPU 或 ASCENDC_CPU_DEBUG 下的纯 Host 编译单元不引入设备头（kernel_operator.h）或本地仿真器符号
 #endif
 
-#if (defined(ASCEND_NPU) && (defined(__AICORE__) || defined(ASCENDC_KERNEL_SOURCE))) || \
-    (defined(ASCENDC_CPU_DEBUG) && defined(ASCENDC_KERNEL_SOURCE)) || \
-    defined(HOST_NATIVE_SIM)
+#if defined(HOST_NATIVE_SIM) || defined(ASCENDC_KERNEL_SOURCE) || defined(__CCE_AICORE__)
 namespace ascend_gc_moe {
 
 // 在 MIX_AIC_1_2（1 AIC : 2 AIV）混合核组模式下统一获取物理核组编号 [0, blockDim)：

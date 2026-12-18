@@ -1,4 +1,4 @@
-// Stage-0 Green Context 硬件并存探针设备端核函数（独立编译单元供 bisheng/ascendc.cmake 编译）
+// Stage-0 Green Context 硬件并存探针：通信分区核函数（AIV_ONLY，一文件一核满足 bisheng 单核工程规范）
 #ifndef ASCENDC_KERNEL_SOURCE
 #define ASCENDC_KERNEL_SOURCE 1
 #endif
@@ -35,21 +35,5 @@ extern "C" __global__ __aicore__ void probe_comm_kernel(GM_ADDR ws_addr, uint32_
         }
         SpinBusyCycles(work_cycles);
         GcStoreSignal(&ws->comm_end[cid], static_cast<int64_t>(AscendC::GetSystemCycle()));
-    }
-}
-
-extern "C" __global__ __aicore__ void probe_comp_kernel(GM_ADDR ws_addr, uint32_t comp_groups, uint64_t work_cycles) {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    uint32_t gid = ascend_gc_moe::GetMixGroupId();
-    if (gid >= comp_groups) return;
-    __gm__ ProbeWorkspace* ws = reinterpret_cast<__gm__ ProbeWorkspace*>(ws_addr);
-
-    if ASCEND_IS_AIC {
-        GcStoreSignal(&ws->comp_start[gid], static_cast<int64_t>(AscendC::GetSystemCycle()));
-        while (GcLoadSignal(&ws->handshake) < 1) {
-            GcSpinPause();
-        }
-        SpinBusyCycles(work_cycles);
-        GcStoreSignal(&ws->comp_end[gid], static_cast<int64_t>(AscendC::GetSystemCycle()));
     }
 }

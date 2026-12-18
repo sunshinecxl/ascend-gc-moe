@@ -177,7 +177,11 @@ struct MultiRankHarness {
 #if defined(ASCENDC_CPU_DEBUG)
     // Shared GM buffers for tikicpulib multi-process core twin-debug
     std::vector<GM_ADDR> w1_nz_gm, w2_nz_gm, w1_sc_gm, w2_sc_gm, y_out_gm;
-    GM_ADDR sw1_nz_gm = nullptr, sw2_nz_gm = nullptr, sw1_sc_gm = nullptr, sw2_sc_gm = nullptr;
+    // 注意 GM_ADDR 为文本替换宏（uint8_t*），必须逐行独立声明指针成员
+    GM_ADDR sw1_nz_gm = nullptr;
+    GM_ADDR sw2_nz_gm = nullptr;
+    GM_ADDR sw1_sc_gm = nullptr;
+    GM_ADDR sw2_sc_gm = nullptr;
 #endif
 
     MultiRankHarness(uint32_t p, uint32_t e, uint32_t h, uint32_t i, uint32_t topk,

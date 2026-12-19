@@ -1,9 +1,7 @@
 """单台昇腾 910C 16-Die（EP16）Decode 阶段多 batch 端到端时延分级 Sweep 基准脚本。"""
 
 import os
-import signal
 import statistics
-import sys
 import torch
 import torch.distributed as dist
 
@@ -12,13 +10,7 @@ import ascend_gc_moe
 import torch_npu  # noqa: F401
 
 
-def _handle_sigterm(signum, _frame):
-    # 捕获 torchrun 发出的 SIGTERM，转为 SystemExit 以触发 finally 块释放 NPU / SHMEM 资源
-    sys.exit(128 + signum)
-
-
 def benchmark_gc_moe(T_list=(1, 2, 4, 8, 16, 32, 64, 128, 256)):
-    signal.signal(signal.SIGTERM, _handle_sigterm)
     local_rank = int(os.environ.get("LOCAL_RANK", os.environ.get("RANK", "0")))
     torch.npu.set_device(local_rank)
     dist.init_process_group(backend="hccl")

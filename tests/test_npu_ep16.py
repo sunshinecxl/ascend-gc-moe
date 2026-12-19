@@ -1,8 +1,6 @@
 """单台昇腾 910C 16-Die（EP16）上板精度与 aclgraph 多 batch 重放验证脚本。"""
 
 import os
-import signal
-import sys
 import torch
 import torch.distributed as dist
 
@@ -11,13 +9,7 @@ import ascend_gc_moe
 import torch_npu  # noqa: F401
 
 
-def _handle_sigterm(signum, _frame):
-    # 捕获 torchrun 发出的 SIGTERM，转为 SystemExit 以触发 finally 块释放 NPU / SHMEM 资源
-    sys.exit(128 + signum)
-
-
 def main():
-    signal.signal(signal.SIGTERM, _handle_sigterm)
     local_rank = int(os.environ.get("LOCAL_RANK", os.environ.get("RANK", "0")))
     torch.npu.set_device(local_rank)
     dist.init_process_group(backend="hccl")

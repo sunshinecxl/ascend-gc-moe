@@ -107,6 +107,8 @@ void AscendGreenContextPair::Init(int32_t dev_id, uint32_t requested_comm_groups
         };
         create_fast_stream(&comm_stream, "Create comm_stream failed");
         create_fast_stream(&comp_stream, "Create comp_stream failed");
+        // 创建独立私有捕获流，防止在 torch_npu 默认流上直接捕获图引发 TaskQueue 竞争
+        create_fast_stream(&capture_stream, "Create capture_stream failed");
 
         // 按 1 AIC : 2 AIV 偶核组切分，保留独立 g_comm 核组配额，避免 CUBE_CORE=0 引发调度饥饿
         CheckAcl(aclrtSetStreamResLimit(comm_stream, ACL_RT_DEV_RES_CUBE_CORE, g_comm),
@@ -173,6 +175,7 @@ void AscendGreenContextPair::InvalidateWorkspaceGraphs(uintptr_t symm_base) {
 
 void AscendGreenContextPair::Destroy() {
     if (!initialized && comm_stream == nullptr && comp_stream == nullptr &&
+        capture_stream == nullptr &&
         ev_fork == nullptr && ev_disp_done == nullptr && ev_comp_done == nullptr &&
         eager_tiling_dev_ring_ == nullptr && eager_tiling_host_ring_ == nullptr &&
         graph_cache_.empty()) {
@@ -187,6 +190,9 @@ void AscendGreenContextPair::Destroy() {
     if (comp_stream != nullptr) {
         aclrtSynchronizeStream(comp_stream);
     }
+    if (capture_stream != nullptr) {
+        aclrtSynchronizeStream(capture_stream);
+    }
     for (auto& kv : graph_cache_) {
         DestroyGraphEntryResources(kv.second);
     }
@@ -200,7 +206,8 @@ void AscendGreenContextPair::Destroy() {
     if (ev_comp_done) aclrtDestroyEvent(ev_comp_done);
     if (comm_stream) aclrtDestroyStream(comm_stream);
     if (comp_stream) aclrtDestroyStream(comp_stream);
-    comm_stream = comp_stream = nullptr;
+    if (capture_stream) aclrtDestroyStream(capture_stream);
+    comm_stream = comp_stream = capture_stream = nullptr;
     ev_fork = ev_disp_done = ev_comp_done = nullptr;
     device_id = -1;
     initialized = false;
@@ -319,18 +326,22 @@ void AscendGreenContextPair::Execute(const LaunchRoleArgs& args, aclrtStream cal
         const char* strict_env = std::getenv("GC_MOE_STRICT_ACLGRAPH");
         bool strict_graph = (strict_env != nullptr && std::strcmp(strict_env, "1") == 0);
 
+        // 捕获前同步调用方流，确保前置 copy_in 已落盘 HBM；并在独立私有 capture_stream 上执行图捕获
+        CheckAcl(aclrtSynchronizeStream(exec_stream), "Synchronize exec_stream before aclgraph capture failed");
+        aclrtStream cap_stream = (capture_stream != nullptr) ? capture_stream : exec_stream;
+
         std::string cap_exc_msg;
-        aclError cap_err = aclmdlRICaptureBegin(exec_stream, ACL_MODEL_RI_CAPTURE_MODE_RELAXED);
+        aclError cap_err = aclmdlRICaptureBegin(cap_stream, ACL_MODEL_RI_CAPTURE_MODE_RELAXED);
         if (cap_err == ACL_SUCCESS) {
             try {
-                LaunchEager(args, static_cast<GM_ADDR>(entry.dev_tiling), mode, exec_stream,
+                LaunchEager(args, static_cast<GM_ADDR>(entry.dev_tiling), mode, cap_stream,
                             entry.ev_fork, entry.ev_disp_done, entry.ev_comp_done);
-                cap_err = aclmdlRICaptureEnd(exec_stream, &entry.graph);
+                cap_err = aclmdlRICaptureEnd(cap_stream, &entry.graph);
             } catch (const std::exception& e) {
                 cap_exc_msg = e.what();
-                // 异常退出前必须强制结束流捕获，防止 exec_stream 滞留在 CAPTURED 状态引发 EE1016
+                // 异常退出前必须强制结束流捕获，防止 cap_stream 滞留在 CAPTURED 状态引发 EE1016
                 aclmdlRI aborted_graph = nullptr;
-                aclmdlRICaptureEnd(exec_stream, &aborted_graph);
+                aclmdlRICaptureEnd(cap_stream, &aborted_graph);
                 if (aborted_graph != nullptr) {
                     aclmdlRIDestroy(aborted_graph);
                 }

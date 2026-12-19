@@ -107,6 +107,8 @@ public:
     int32_t device_id = -1;
     aclrtStream comm_stream = nullptr;
     aclrtStream comp_stream = nullptr;
+    // 独立的私有 aclgraph 捕获流：避免直接对 torch_npu 默认流调用 aclmdlRICaptureBegin
+    aclrtStream capture_stream = nullptr;
     aclrtEvent ev_fork = nullptr;
     aclrtEvent ev_disp_done = nullptr;
     aclrtEvent ev_comp_done = nullptr;

@@ -111,18 +111,63 @@ if [[ "$#" -eq 0 ]]; then
   set -- "${ROOT}/tests/test_npu_ep16.py"
 fi
 
-# 在进入 NPU 等待/抢占之前完成全部 CPU 侧增量构建，确保 NPU 一旦空闲立即抢占拉起
+# 在进入 NPU 等待/抢占之前完成全部 CPU 侧增量构建，基于内容哈希 stamp + 时间戳双重校验，确保核/扩展与当前 git 源码严格一致
 _force_ext_rebuild=0
+_find_kernel_lib() {
+  local cand
+  for cand in \
+    "${ROOT}/build_npu/lib/libgc_moe_kernels.so" \
+    "${ROOT}/build_npu/lib/libgc_moe_kernels.a" \
+    "${ROOT}/build_npu/lib64/libgc_moe_kernels.so" \
+    "${ROOT}/build_npu/lib64/libgc_moe_kernels.a" \
+    "${ROOT}/build_npu/libgc_moe_kernels.so" \
+    "${ROOT}/build_npu/libgc_moe_kernels.a"; do
+    if [[ -f "${cand}" ]]; then
+      printf '%s\n' "${cand}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+_compute_src_stamp() {
+  local -a files=("$@")
+  local git_rev="nogit"
+  git_rev="$(git -C "${ROOT}" rev-parse HEAD 2>/dev/null || echo nogit)"
+  local hasher=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    hasher="sha256sum"
+  elif command -v shasum >/dev/null 2>&1; then
+    hasher="shasum -a 256"
+  else
+    hasher="cksum"
+  fi
+  {
+    printf 'git=%s\n' "${git_rev}"
+    local f
+    for f in "${files[@]}"; do
+      if [[ -f "${f}" ]]; then
+        ${hasher} "${f}"
+      fi
+    done
+  } | ${hasher} | awk '{print $1}'
+}
+
+_kernel_stamp_now="$(_compute_src_stamp "${ROOT}/CMakeLists.txt" "${ROOT}/csrc/include/"* "${ROOT}/csrc/kernels/"*)"
+_kernel_stamp_file="${ROOT}/build_npu/.kernel_stamp"
 _need_kernel_rebuild() {
   [[ "${GC_MOE_SKIP_KERNEL_REBUILD:-0}" == "1" ]] && return 1
   [[ -f "${ROOT}/build_npu/CMakeCache.txt" ]] || return 1
   local klib=""
-  if [[ -f "${ROOT}/build_npu/lib/libgc_moe_kernels.so" ]]; then
-    klib="${ROOT}/build_npu/lib/libgc_moe_kernels.so"
-  elif [[ -f "${ROOT}/build_npu/lib/libgc_moe_kernels.a" ]]; then
-    klib="${ROOT}/build_npu/lib/libgc_moe_kernels.a"
-  else
-    return 1
+  if ! klib="$(_find_kernel_lib)"; then
+    return 0
+  fi
+  local saved_stamp=""
+  if [[ -f "${_kernel_stamp_file}" ]]; then
+    saved_stamp="$(cat "${_kernel_stamp_file}" 2>/dev/null || true)"
+  fi
+  if [[ "${saved_stamp}" != "${_kernel_stamp_now}" ]]; then
+    return 0
   fi
   local f
   for f in "${ROOT}/CMakeLists.txt" "${ROOT}/csrc/include/"* "${ROOT}/csrc/kernels/"*; do
@@ -156,15 +201,25 @@ if _need_kernel_rebuild; then
   rm -rf "${ROOT}/build_npu" && mkdir -p "${ROOT}/build_npu"
   cmake "${_cmake_args[@]}"
   cmake --build "${ROOT}/build_npu" --target gc_moe_kernels -j"${GC_MOE_BUILD_JOBS:-8}"
+  printf '%s\n' "${_kernel_stamp_now}" > "${_kernel_stamp_file}"
   _force_ext_rebuild=1
 else
   echo "=== [Rebuild] gc_moe_kernels is up-to-date (git=$(git -C "${ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)) ==="
 fi
 
-# 仅在 build_npu 已编译完成且检测到 Host 侧 C++ 源码或核库更新时，自动增量重编 ascend_gc_moe_ext
+# 仅在 build_npu 已编译完成且检测到 Host 侧 C++ 源码或核库更新（或 stamp 变化）时，自动增量重编 ascend_gc_moe_ext
+_ext_stamp_file="${ROOT}/build_npu/.ext_stamp"
+_ext_klib_sig() {
+  local klib=""
+  if klib="$(_find_kernel_lib)"; then
+    printf '%s:%s\n' "$(wc -c < "${klib}")" "$(cksum "${klib}" | awk '{print $1}')"
+  else
+    printf 'missing\n'
+  fi
+}
 _need_ext_rebuild() {
   [[ "${GC_MOE_SKIP_EXT_REBUILD:-0}" == "1" ]] && return 1
-  if [[ ! -f "${ROOT}/build_npu/lib/libgc_moe_kernels.so" && ! -f "${ROOT}/build_npu/lib/libgc_moe_kernels.a" ]]; then
+  if ! _find_kernel_lib >/dev/null 2>&1; then
     return 1
   fi
   [[ "${_force_ext_rebuild}" -eq 1 ]] && return 0
@@ -178,6 +233,16 @@ _need_ext_rebuild() {
     fi
   done
   if [[ -z "${ext_so}" ]]; then
+    return 0
+  fi
+  local cur_ext_stamp=""
+  cur_ext_stamp="$(_compute_src_stamp "${ROOT}/setup.py" "${ROOT}/csrc/include/"* "${ROOT}/csrc/runtime/"* "${ROOT}/csrc/kernels/weight_prepack."*)
+klib=$(_ext_klib_sig)"
+  local saved_ext_stamp=""
+  if [[ -f "${_ext_stamp_file}" ]]; then
+    saved_ext_stamp="$(cat "${_ext_stamp_file}" 2>/dev/null || true)"
+  fi
+  if [[ "${saved_ext_stamp}" != "${cur_ext_stamp}" ]]; then
     return 0
   fi
   local f
@@ -196,6 +261,10 @@ if _need_ext_rebuild; then
     export MAX_JOBS="${GC_MOE_BUILD_JOBS:-8}"
     ASCEND_NPU=1 "${PY_BIN}" -m pip install --no-build-isolation --no-deps -e .
   )
+  {
+    _compute_src_stamp "${ROOT}/setup.py" "${ROOT}/csrc/include/"* "${ROOT}/csrc/runtime/"* "${ROOT}/csrc/kernels/weight_prepack."*
+    printf 'klib=%s\n' "$(_ext_klib_sig)"
+  } > "${_ext_stamp_file}"
 fi
 
 # 执行 NPU 空闲探测 / 等待抢占逻辑

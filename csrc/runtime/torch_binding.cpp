@@ -1,10 +1,13 @@
 // PyTorch / torch_npu Pybind11 扩展绑定：暴露对称堆管理、NZ 预打包与 w8a8_gc_moe 算子下发接口
 #include <torch/extension.h>
+#include <c10/core/DeviceGuard.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <vector>
 
@@ -67,6 +70,22 @@ struct PyWorkspaceHolder {
 };
 
 #if defined(ASCEND_NPU)
+// SFINAE 兼容 torch_npu 不同版本的 NPUStream::stream(bool need_empty) 重载：
+// 显式传 true 刷新 torch_npu 异步 TaskQueue，防止前置 PyTorch NPU 算子尚未入流即被原始 ACL 调用抢跑。
+template <typename S>
+static auto CallFlushedStream(const S& s, int) -> decltype(s.stream(true)) {
+    return s.stream(true);
+}
+
+template <typename S>
+static auto CallFlushedStream(const S& s, long) -> decltype(s.stream()) {
+    return s.stream();
+}
+
+static aclrtStream GetFlushedNpuStream(int32_t dev_id) {
+    return CallFlushedStream(c10_npu::getCurrentNPUStream(dev_id), 0);
+}
+
 AscendGreenContextPair& GetThreadLocalGreenPair(int32_t device_id, uint32_t comm_groups) {
     std::lock_guard<std::mutex> lk(g_runtime_mtx);
     auto& ptr = g_pairs[device_id];
@@ -209,8 +228,9 @@ void PyLaunchW8A8GcMoe(
     bool use_aclgraph) {
 #if defined(ASCEND_NPU)
     TORCH_CHECK(holder && !holder->released, "SymmBuffer workspace has already been released");
+    c10::OptionalDeviceGuard dev_guard(y_bf16.device());
     int32_t dev_id = y_bf16.device().index();
-    aclrtStream stream = c10_npu::getCurrentNPUStream(dev_id).stream();
+    aclrtStream stream = GetFlushedNpuStream(dev_id);
     uint32_t T = static_cast<uint32_t>(x_int8.size(0));
     TORCH_CHECK(T <= holder->capacity, "tokens exceed workspace capacity");
 
@@ -264,6 +284,146 @@ void PyLaunchW8A8GcMoe(
 #endif
 }
 
+// 逐阶段回读对称堆控制头与关键缓冲区状态，用于定位全 0 输出或精度异常发生的确切阶段
+std::string PyInspectWorkspaceState(std::shared_ptr<PyWorkspaceHolder> holder, uint32_t tokens_this_rank) {
+#if defined(ASCEND_NPU)
+    if (!holder || holder->released || !holder->ws.local_base) {
+        return "[Inspect] workspace is null or released";
+    }
+    if (holder->ws.device_id >= 0) {
+        aclrtSetDevice(holder->ws.device_id);
+    }
+    aclrtSynchronizeDevice();
+
+    auto d2h = [&](uint64_t off, void* dst, size_t bytes) -> bool {
+        if (bytes == 0 || off + bytes > holder->layout.total_symm_bytes) return false;
+        return aclrtMemcpy(dst, bytes, holder->ws.local_base + off, bytes, ACL_MEMCPY_DEVICE_TO_HOST) == ACL_SUCCESS;
+    };
+
+    std::ostringstream oss;
+    AscendSymmHeader hdr{};
+    if (!d2h(0, &hdr, sizeof(AscendSymmHeader))) {
+        return "[Inspect] failed to copy AscendSymmHeader D2H";
+    }
+    uint32_t P = holder->ws.num_ranks;
+    oss << "my_pe=" << holder->ws.my_pe << " P=" << P
+        << " recv_parity=" << hdr.recv_parity.val
+        << " role3_epoch=" << hdr.role3_epoch.val
+        << " total_logical_blocks=(ep=" << (hdr.total_logical_blocks.val >> 32)
+        << ", n=" << (hdr.total_logical_blocks.val & 0xFFFFFFFFLL) << ")\n";
+    oss << "  tag1_arrived=[";
+    for (uint32_t pe = 0; pe < P && pe < MAX_RANKS_910C; ++pe) {
+        if (pe) oss << ",";
+        oss << hdr.tag1_arrived[pe].val;
+    }
+    oss << "] combine_ready=[";
+    for (uint32_t pe = 0; pe < P && pe < MAX_RANKS_910C; ++pe) {
+        if (pe) oss << ",";
+        oss << hdr.combine_ready[pe].val;
+    }
+    oss << "]\n";
+    oss << "  comp_group_ctrl[0..3]=[";
+    for (uint32_t g = 0; g < 4 && g < holder->comp_groups && g < MAX_COMP_GROUPS; ++g) {
+        if (g) oss << ",";
+        oss << hdr.comp_group_ctrl[g].val;
+    }
+    oss << "] l1_full[0..3]=[";
+    for (uint32_t s = 0; s < 4 && s < holder->ring_capacity; ++s) {
+        if (s) oss << ",";
+        oss << hdr.l1_full_count[s].val;
+    }
+    oss << "] l1_empty[0..3]=[";
+    for (uint32_t s = 0; s < 4 && s < holder->ring_capacity; ++s) {
+        if (s) oss << ",";
+        oss << hdr.l1_empty_count[s].val;
+    }
+    oss << "]\n";
+
+    uint32_t T = std::max<uint32_t>(1u, std::min<uint32_t>(tokens_this_rank, holder->capacity));
+    uint32_t H = holder->hidden;
+    uint32_t I = holder->intermediate;
+    uint32_t k = holder->topk;
+    uint32_t in_x_bytes = std::min<uint32_t>(T * H, 4096u);
+    std::vector<int8_t> in_x(in_x_bytes, 0);
+    std::vector<float> in_sc(T, 0.0f);
+    std::vector<int32_t> topk_idx(T * k, -1);
+    std::vector<float> topk_w(T * k, 0.0f);
+    d2h(holder->layout.off_input_x, in_x.data(), in_x.size());
+    d2h(holder->layout.off_input_scale, in_sc.data(), in_sc.size() * sizeof(float));
+    d2h(holder->layout.off_topk_idx, topk_idx.data(), topk_idx.size() * sizeof(int32_t));
+    d2h(holder->layout.off_topk_weights, topk_w.data(), topk_w.size() * sizeof(float));
+    int in_x_max = 0;
+    for (int8_t v : in_x) in_x_max = std::max(in_x_max, std::abs(static_cast<int>(v)));
+    oss << "  input_x max_abs(first " << in_x_bytes << ")=" << in_x_max
+        << " input_scale[0]=" << in_sc[0]
+        << " topk_idx[0..3]=[" << topk_idx[0];
+    for (uint32_t j = 1; j < std::min<uint32_t>(k, 4u); ++j) oss << "," << topk_idx[j];
+    oss << "] topk_w[0]=" << topk_w[0] << "\n";
+
+    RoutedTokenMeta out_m0{};
+    LogicalBlockDesc desc0{};
+    RoutedTokenMeta ring_m0{};
+    float ring_sc0 = 0.0f;
+    uint32_t ring_x_bytes = std::min<uint32_t>(H, 4096u);
+    std::vector<int8_t> ring_x(ring_x_bytes, 0);
+    d2h(holder->layout.off_outgoing_meta[0], &out_m0, sizeof(out_m0));
+    d2h(holder->layout.off_logical_descs, &desc0, sizeof(desc0));
+    d2h(holder->layout.off_ring_x, ring_x.data(), ring_x.size());
+    d2h(holder->layout.off_ring_scale, &ring_sc0, sizeof(float));
+    d2h(holder->layout.off_ring_meta, &ring_m0, sizeof(ring_m0));
+    int ring_x_max = 0;
+    for (int8_t v : ring_x) ring_x_max = std::max(ring_x_max, std::abs(static_cast<int>(v)));
+    oss << "  out_meta[0]=(pe=" << out_m0.src_pe << ",t=" << out_m0.src_token << ",slot=" << out_m0.topk_slot << ",w=" << out_m0.route_weight << ")"
+        << " desc[0]=(e=" << desc0.local_expert << ",m=" << desc0.valid_m << ",off=" << desc0.expert_token_offset << ")"
+        << " ring_x max_abs=" << ring_x_max << " ring_sc[0]=" << ring_sc0
+        << " ring_meta[0]=(pe=" << ring_m0.src_pe << ",t=" << ring_m0.src_token << ",slot=" << ring_m0.topk_slot << ")\n";
+
+    uint64_t l2_off = holder->layout.off_l2_workspace;
+    uint64_t w1_out_bytes = AlignUpU64(static_cast<uint64_t>(128u) * 2ULL * I * sizeof(int32_t), 512ULL);
+    uint64_t mid_i8_bytes = AlignUpU64(static_cast<uint64_t>(128u) * I * sizeof(int8_t), 512ULL);
+    uint64_t mid_sc_bytes = AlignUpU64(static_cast<uint64_t>(128u) * sizeof(float), 512ULL);
+    std::vector<int32_t> w1_row(2u * I, 0);
+    std::vector<int8_t> mid_row(I, 0);
+    std::vector<int32_t> w2_row(H, 0);
+    d2h(l2_off, w1_row.data(), w1_row.size() * sizeof(int32_t));
+    d2h(l2_off + w1_out_bytes, mid_row.data(), mid_row.size() * sizeof(int8_t));
+    d2h(l2_off + w1_out_bytes + mid_i8_bytes + mid_sc_bytes, w2_row.data(), w2_row.size() * sizeof(int32_t));
+    int64_t w1_max = 0, w2_max = 0;
+    int mid_max = 0;
+    for (int32_t v : w1_row) w1_max = std::max<int64_t>(w1_max, std::llabs(static_cast<long long>(v)));
+    for (int8_t v : mid_row) mid_max = std::max(mid_max, std::abs(static_cast<int>(v)));
+    for (int32_t v : w2_row) w2_max = std::max<int64_t>(w2_max, std::llabs(static_cast<long long>(v)));
+    oss << "  grp0_L2: w1_i32 max_abs=" << w1_max << " mid_i8 max_abs=" << mid_max << " w2_i32 max_abs=" << w2_max << "\n";
+
+    uint32_t has_shared = (holder->num_shared_experts > 0) ? 1u : 0u;
+    uint32_t combine_slots = k + has_shared;
+    std::vector<uint16_t> comb_tok0(static_cast<size_t>(combine_slots) * H, 0);
+    for (int p = 0; p < 2; ++p) {
+        d2h(holder->layout.off_combine_buf[p], comb_tok0.data(), comb_tok0.size() * sizeof(uint16_t));
+        float routed_max = 0.0f, shared_max = 0.0f;
+        for (uint32_t s = 0; s < k; ++s) {
+            for (uint32_t h = 0; h < H; ++h) {
+                float fv = std::fabs(BF16ToFloat(comb_tok0[static_cast<size_t>(s) * H + h]));
+                if (fv > routed_max) routed_max = fv;
+            }
+        }
+        if (has_shared) {
+            for (uint32_t h = 0; h < H; ++h) {
+                float fv = std::fabs(BF16ToFloat(comb_tok0[static_cast<size_t>(k) * H + h]));
+                if (fv > shared_max) shared_max = fv;
+            }
+        }
+        oss << "  combine_buf[" << p << "] tok0: routed_max_abs=" << routed_max
+            << " shared_max_abs=" << shared_max << (p == 0 ? " |" : "\n");
+    }
+    return oss.str();
+#else
+    (void)holder;
+    (void)tokens_this_rank;
+    return "[Inspect] unavailable outside ASCEND_NPU";
+#endif
+}
+
 } // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -278,5 +438,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("create_workspace", &PyCreateWorkspace);
     m.def("prepack_routed_weights", &PyPrepackRoutedWeights);
     m.def("launch_w8a8_gc_moe", &PyLaunchW8A8GcMoe);
+    m.def("inspect_workspace_state", &PyInspectWorkspaceState,
+          pybind11::arg("holder"), pybind11::arg("tokens_this_rank") = 1);
     m.def("cleanup_runtime", &PyCleanupRuntime, pybind11::arg("collective") = false);
 }

@@ -83,6 +83,29 @@ need_rebuild_kernels() {
   return 1
 }
 
+_compute_src_stamp() {
+  local -a files=("$@")
+  local git_rev="nogit"
+  git_rev="$(git -C "${ROOT}" rev-parse HEAD 2>/dev/null || echo nogit)"
+  local hasher=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    hasher="sha256sum"
+  elif command -v shasum >/dev/null 2>&1; then
+    hasher="shasum -a 256"
+  else
+    hasher="cksum"
+  fi
+  {
+    printf 'git=%s\n' "${git_rev}"
+    local f
+    for f in "${files[@]}"; do
+      if [[ -f "${f}" ]]; then
+        ${hasher} "${f}"
+      fi
+    done
+  } | ${hasher} | awk '{print $1}'
+}
+
 if need_rebuild_kernels; then
   if ! configure_and_build "${KERNEL_LIB_TYPE}"; then
     if [[ "${KERNEL_LIB_TYPE}" == "SHARED" ]]; then
@@ -92,6 +115,7 @@ if need_rebuild_kernels; then
       exit 1
     fi
   fi
+  _compute_src_stamp "${ROOT}/CMakeLists.txt" "${ROOT}/csrc/include/"* "${ROOT}/csrc/kernels/"* > "${BUILD_DIR}/.kernel_stamp"
 else
   echo "=== [Skip Build] Existing build_npu kernel artifacts are up-to-date (set FORCE_REBUILD_NPU=1 to force rebuild) ==="
 fi
@@ -300,6 +324,17 @@ echo "=== [Step 2] Building ascend_gc_moe_ext torch_npu extension ==="
 cd "${ROOT}"
 export MAX_JOBS="${BUILD_JOBS}"
 ASCEND_NPU=1 "${PYTHON_BIN}" -m pip install --no-build-isolation --no-deps -e .
+_klib_sig=""
+for _kc in "${BUILD_DIR}/lib/libgc_moe_kernels.so" "${BUILD_DIR}/lib/libgc_moe_kernels.a" "${BUILD_DIR}/lib64/libgc_moe_kernels.so" "${BUILD_DIR}/libgc_moe_kernels.so" "${BUILD_DIR}/libgc_moe_kernels.a"; do
+  if [[ -f "${_kc}" ]]; then
+    _klib_sig="$(wc -c < "${_kc}"):$(cksum "${_kc}" | awk '{print $1}')"
+    break
+  fi
+done
+{
+  _compute_src_stamp "${ROOT}/setup.py" "${ROOT}/csrc/include/"* "${ROOT}/csrc/runtime/"* "${ROOT}/csrc/kernels/weight_prepack."*
+  printf 'klib=%s\n' "${_klib_sig}"
+} > "${BUILD_DIR}/.ext_stamp"
 ASCEND_SLOG_PRINT_TO_STDOUT=0 "${PYTHON_BIN}" -c "import torch, torch_npu, ascend_gc_moe, ascend_gc_moe_ext; print('[Step 2 PASS] ascend_gc_moe_ext loaded with torch_npu:', ascend_gc_moe_ext.__file__)"
 echo "=== [Ready] 下一步请使用以下命令运行 EP16 验证与基准 ==="
 echo "  bash scripts/run_npu_ep.sh tests/test_npu_ep16.py"

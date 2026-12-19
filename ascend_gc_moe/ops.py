@@ -258,6 +258,19 @@ def w8a8_gc_moe(
     return y
 
 
+def inspect_workspace_state(
+    symm_buf: AscendGCSymmBuffer,
+    tokens_this_rank: int = 1,
+) -> str:
+    """回读对称堆控制头、Token Ring、L2 中间区与 combine_buf 摘要，用于 NPU 故障定位。"""
+    if symm_buf.is_released:
+        return "[Inspect] AscendGCSymmBuffer already released"
+    ext = _load_ext()
+    if not hasattr(ext, "inspect_workspace_state"):
+        return "[Inspect] inspect_workspace_state unavailable in loaded extension"
+    return str(ext.inspect_workspace_state(symm_buf._holder, int(tokens_this_rank)))
+
+
 def reference_w8a8_moe_forward(
     x_int8_all: torch.Tensor,
     x_scale_all: torch.Tensor,

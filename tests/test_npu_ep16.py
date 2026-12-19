@@ -1,12 +1,28 @@
 """单台昇腾 910C 16-Die（EP16）上板精度与 aclgraph 多 batch 重放验证脚本。"""
 
 import os
+import time
 import torch
 import torch.distributed as dist
 
 # 必须先于 torch_npu 导入 ascend_gc_moe：在污染的 LD_LIBRARY_PATH 下优先以 RTLD_GLOBAL 预加载匹配的 CANN 动态库
 import ascend_gc_moe
 import torch_npu  # noqa: F401
+
+
+def _check_output_or_dump(tag: str, y_tensor: torch.Tensor, symm_buf, rank: int, T: int, elapsed_ms: float) -> None:
+    """校验输出有限且非全 0；失败时立刻回读对称堆与 L2 中间区状态，精准定位故障阶段。"""
+    is_fin = bool(torch.isfinite(y_tensor).all().item())
+    y_max = y_tensor.float().abs().max().item() if is_fin else float("nan")
+    if not is_fin or y_max <= 0.0:
+        diag = ascend_gc_moe.inspect_workspace_state(symm_buf, T)
+        print(
+            f"[DIAG rank={rank} {tag} T={T} elapsed_ms={elapsed_ms:.2f} finite={is_fin} max_abs={y_max}]\n{diag}",
+            flush=True,
+        )
+        if not is_fin:
+            raise AssertionError(f"Non-finite output on rank {rank}, {tag}, T={T}")
+        raise AssertionError(f"All-zero output on rank {rank}, {tag}, T={T}")
 
 
 def main():
@@ -66,10 +82,38 @@ def main():
                 topk_w = torch.softmax(torch.randn((T, k), dtype=torch.float32, device=device), dim=-1)
                 y = torch.empty((T, H), dtype=torch.bfloat16, device=device)
 
-                # 对 T == 8 先执行 1 次 Eager 路径校验（对比 Eager 与 aclgraph 输出是否逐比特一致）
+                # 对 T == 1 依次递进校验：Eager Mode B -> Eager Mode A -> aclgraph Mode A
+                y_mode_b = None
                 y_eager = None
-                if T == 8:
+                prev_mode = os.environ.get("GC_MOE_ASCEND_MODE")
+                if T == 1:
+                    try:
+                        os.environ["GC_MOE_ASCEND_MODE"] = "B"
+                        y_mode_b = torch.empty((T, H), dtype=torch.bfloat16, device=device)
+                        t0 = time.perf_counter()
+                        ascend_gc_moe.w8a8_gc_moe(
+                            y_mode_b, x_int8, x_scale, topk_idx, topk_w,
+                            w1_nz, w2_nz, w1_sc_inter, w2_sc_dev, symm_buf,
+                            shared_w1_nz=sw1_nz, shared_w2_nz=sw2_nz,
+                            shared_w1_scale=sw1_sc_inter, shared_w2_scale=sw2_sc_dev,
+                            use_aclgraph=False,
+                        )
+                        torch.npu.synchronize()
+                        elapsed_b = (time.perf_counter() - t0) * 1000.0
+                        _check_output_or_dump("modeB_eager", y_mode_b, symm_buf, rank, T, elapsed_b)
+                        if rank == 0:
+                            print(
+                                f"[PASS] EP{world_size} T=1 Mode B eager: max_abs={y_mode_b.float().abs().max().item():.4f}, {elapsed_b:.2f} ms",
+                                flush=True,
+                            )
+                    finally:
+                        if prev_mode is None:
+                            os.environ.pop("GC_MOE_ASCEND_MODE", None)
+                        else:
+                            os.environ["GC_MOE_ASCEND_MODE"] = prev_mode
+
                     y_eager = torch.empty((T, H), dtype=torch.bfloat16, device=device)
+                    t0 = time.perf_counter()
                     ascend_gc_moe.w8a8_gc_moe(
                         y_eager, x_int8, x_scale, topk_idx, topk_w,
                         w1_nz, w2_nz, w1_sc_inter, w2_sc_dev, symm_buf,
@@ -78,13 +122,36 @@ def main():
                         use_aclgraph=False,
                     )
                     torch.npu.synchronize()
-                    assert torch.isfinite(y_eager).all(), f"Non-finite eager output on rank {rank}, T={T}"
-                    eager_max = y_eager.float().abs().max().item()
-                    assert eager_max > 0.0, f"All-zero eager output on rank {rank}, T={T}"
+                    elapsed_a = (time.perf_counter() - t0) * 1000.0
+                    _check_output_or_dump("modeA_eager", y_eager, symm_buf, rank, T, elapsed_a)
+                    assert torch.equal(y_mode_b, y_eager), (
+                        f"Mode B vs Mode A eager mismatch on rank {rank}, T={T}"
+                    )
+                    if rank == 0:
+                        print(
+                            f"[PASS] EP{world_size} T=1 Mode A eager == Mode B: max_abs={y_eager.float().abs().max().item():.4f}, {elapsed_a:.2f} ms",
+                            flush=True,
+                        )
+
+                # 对 T == 8 先执行 1 次 Eager 路径校验（对比 Eager 与 aclgraph 输出是否逐比特一致）
+                if T == 8:
+                    y_eager = torch.empty((T, H), dtype=torch.bfloat16, device=device)
+                    t0 = time.perf_counter()
+                    ascend_gc_moe.w8a8_gc_moe(
+                        y_eager, x_int8, x_scale, topk_idx, topk_w,
+                        w1_nz, w2_nz, w1_sc_inter, w2_sc_dev, symm_buf,
+                        shared_w1_nz=sw1_nz, shared_w2_nz=sw2_nz,
+                        shared_w1_scale=sw1_sc_inter, shared_w2_scale=sw2_sc_dev,
+                        use_aclgraph=False,
+                    )
+                    torch.npu.synchronize()
+                    elapsed_e = (time.perf_counter() - t0) * 1000.0
+                    _check_output_or_dump("modeA_eager", y_eager, symm_buf, rank, T, elapsed_e)
 
                 # 连续执行 3 次（第 1 次捕获并执行，第 2/3 次跨 parity 双缓冲零 Host 重置重放 aclgraph）
                 y_first = None
                 for rep in range(3):
+                    t0 = time.perf_counter()
                     ascend_gc_moe.w8a8_gc_moe(
                         y, x_int8, x_scale, topk_idx, topk_w,
                         w1_nz, w2_nz, w1_sc_inter, w2_sc_dev, symm_buf,
@@ -93,9 +160,8 @@ def main():
                         use_aclgraph=True,
                     )
                     torch.npu.synchronize()
-                    assert torch.isfinite(y).all(), f"Non-finite output on rank {rank}, T={T}, rep={rep}"
-                    y_max = y.float().abs().max().item()
-                    assert y_max > 0.0, f"All-zero output on rank {rank}, T={T}, rep={rep}"
+                    elapsed_g = (time.perf_counter() - t0) * 1000.0
+                    _check_output_or_dump(f"aclgraph_rep{rep}", y, symm_buf, rank, T, elapsed_g)
                     if rep == 0:
                         y_first = y.clone()
                         if y_eager is not None:
@@ -182,6 +248,10 @@ def main():
                             flush=True,
                         )
                         if not (cos_sim > 0.98 and rel_l2 < 0.08):
+                            print(
+                                f"[DIAG rank=0 accuracy_fail T={T}]\n{ascend_gc_moe.inspect_workspace_state(symm_buf, T)}",
+                                flush=True,
+                            )
                             ok_flag.fill_(0)
                         del (
                             x_all_cpu, x_sc_all_cpu, idx_all_cpu, tw_all_cpu, y_all_cpu,
@@ -192,7 +262,7 @@ def main():
                     dist.broadcast(ok_flag, src=0)
                     assert int(ok_flag.item()) == 1, f"EP{world_size} T={T} accuracy check failed against FP32 ref"
 
-                del x_int8, x_scale, topk_idx, topk_w, y, y_first, y_eager
+                del x_int8, x_scale, topk_idx, topk_w, y, y_first, y_eager, y_mode_b
 
             del w1_nz, w2_nz, w1_sc_inter, w2_sc_dev, sw1_nz, sw2_nz, sw1_sc_inter, sw2_sc_dev
         task_ok = True

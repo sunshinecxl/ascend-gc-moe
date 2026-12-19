@@ -65,6 +65,14 @@ enum class TPosition : uint8_t {
 enum class CacheLine : uint8_t { SINGLE_CACHE_LINE = 0, ENTIRE_DATA_CACHE = 1 };
 enum class DcciDst : uint8_t { CACHELINE_OUT = 0 };
 enum class RoundMode : uint8_t { CAST_NONE = 0, CAST_RINT = 1, CAST_ROUND = 2 };
+enum class QuantMode_t : uint8_t { NoQuant = 0 };
+
+struct DataCopyParams {
+    uint16_t blockCount = 1;
+    uint16_t blockLen = 0;
+    uint16_t srcStride = 0;
+    uint16_t dstStride = 0;
+};
 
 static constexpr int CFG_ROW_MAJOR = 0;
 static constexpr int CFG_NZ = 1;
@@ -224,6 +232,73 @@ private:
     size_t bytes_ = 0;
 };
 
+// 模拟 Ascend C TQue 队列（严格校验 AllocTensor -> EnQue -> DeQue -> FreeTensor 生命周期）
+template <TPosition POS, int32_t DEPTH = 1>
+class TQue {
+public:
+    static_assert(DEPTH >= 1, "TQue depth must be >= 1");
+
+    void Attach(uint8_t* ptr, size_t bytes, uint32_t num) {
+        if (num == 0 || num > static_cast<uint32_t>(DEPTH)) {
+            throw std::runtime_error("SimTQue num must be in [1, DEPTH]");
+        }
+        ptr_ = ptr;
+        bytes_ = bytes;
+        num_ = num;
+        state_ = State::IDLE;
+    }
+
+    template <typename T>
+    LocalTensor<T> AllocTensor() {
+        if (state_ != State::IDLE) {
+            throw std::runtime_error("SimTQue lifecycle violation: AllocTensor requires IDLE state");
+        }
+        state_ = State::ALLOCATED;
+        return LocalTensor<T>(reinterpret_cast<T*>(ptr_), bytes_ / sizeof(T), POS);
+    }
+
+    template <typename T>
+    void EnQue(const LocalTensor<T>& t) {
+        if (state_ != State::ALLOCATED) {
+            throw std::runtime_error("SimTQue lifecycle violation: EnQue requires ALLOCATED state");
+        }
+        if (t.GetPosition() != POS) {
+            throw std::runtime_error("SimTQue TPosition mismatch in EnQue");
+        }
+        state_ = State::ENQUEUED;
+    }
+
+    template <typename T>
+    LocalTensor<T> DeQue() {
+        if (state_ != State::ENQUEUED) {
+            throw std::runtime_error("SimTQue lifecycle violation: DeQue requires ENQUEUED state");
+        }
+        state_ = State::DEQUEUED;
+        return LocalTensor<T>(reinterpret_cast<T*>(ptr_), bytes_ / sizeof(T), POS);
+    }
+
+    template <typename T>
+    void FreeTensor(LocalTensor<T>& t) {
+        if (state_ != State::DEQUEUED) {
+            throw std::runtime_error("SimTQue lifecycle violation: FreeTensor requires DEQUEUED state");
+        }
+        if (t.GetPosition() != POS) {
+            throw std::runtime_error("SimTQue TPosition mismatch in FreeTensor");
+        }
+        state_ = State::IDLE;
+    }
+
+    size_t GetBytes() const { return bytes_; }
+    uint32_t GetNum() const { return num_; }
+
+private:
+    enum class State : uint8_t { IDLE = 0, ALLOCATED = 1, ENQUEUED = 2, DEQUEUED = 3 };
+    uint8_t* ptr_ = nullptr;
+    size_t bytes_ = 0;
+    uint32_t num_ = 1;
+    State state_ = State::IDLE;
+};
+
 // 仿真态片上存储管理：在 InitBuffer 阶段强制校验是否超出 910C 硬件物理上限
 // （L1 <= 512KB，L0A <= 64KB，L0B <= 64KB，L0C <= 128KB，UB <= 192KB）。
 class TPipe {
@@ -240,6 +315,22 @@ public:
         std::memset(mem.get(), 0, aligned);
         buf.Attach(mem.get(), bytes);
         used += aligned;
+        storage_.push_back(std::move(mem));
+    }
+
+    template <TPosition POS, int32_t DEPTH>
+    void InitBuffer(TQue<POS, DEPTH>& que, uint32_t num, size_t bytes) {
+        size_t aligned = ((bytes + 63ULL) / 64ULL) * 64ULL;
+        size_t total = static_cast<size_t>(num) * aligned;
+        size_t limit = GetLimit(POS);
+        size_t& used = GetUsed(POS);
+        if (used + total > limit) {
+            throw std::runtime_error("SimTPipe exceeded hardware buffer budget!");
+        }
+        auto mem = std::make_unique<uint8_t[]>(total);
+        std::memset(mem.get(), 0, total);
+        que.Attach(mem.get(), bytes, num);
+        used += total;
         storage_.push_back(std::move(mem));
     }
 
@@ -293,6 +384,27 @@ inline void DataCopy(LocalTensor<T> dst, GlobalTensor<T> src, uint32_t count) {
         throw std::runtime_error("SimDataCopy GM->Local requires TPosition::VECIN, A1, or B1");
     }
     std::memcpy(dst.GetPhyAddr(), src.GetPhyAddr(), static_cast<size_t>(count) * sizeof(T));
+}
+
+template <typename T>
+inline void DataCopy(LocalTensor<T> dst, GlobalTensor<T> src, const DataCopyParams& params) {
+    TPosition pos = dst.GetPosition();
+    if (pos != TPosition::VECIN && pos != TPosition::A1 && pos != TPosition::B1) {
+        throw std::runtime_error("SimDataCopy(DataCopyParams) GM->Local requires TPosition::VECIN, A1, or B1");
+    }
+    if (params.blockCount < 1 || params.blockLen < 1) {
+        throw std::runtime_error("SimDataCopy(DataCopyParams) requires blockCount >= 1 and blockLen >= 1");
+    }
+    const size_t block_bytes = static_cast<size_t>(params.blockLen) * 32ULL;
+    const size_t src_gap = static_cast<size_t>(params.srcStride) * 32ULL;
+    const size_t dst_gap = static_cast<size_t>(params.dstStride) * 32ULL;
+    const uint8_t* src_ptr = reinterpret_cast<const uint8_t*>(src.GetPhyAddr());
+    uint8_t* dst_ptr = reinterpret_cast<uint8_t*>(dst.GetPhyAddr());
+    for (uint16_t b = 0; b < params.blockCount; ++b) {
+        std::memcpy(dst_ptr, src_ptr, block_bytes);
+        src_ptr += block_bytes + src_gap;
+        dst_ptr += block_bytes + dst_gap;
+    }
 }
 
 template <typename T>

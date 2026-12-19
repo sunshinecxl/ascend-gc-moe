@@ -234,19 +234,23 @@ void PyLaunchW8A8GcMoe(
     uint32_t T = static_cast<uint32_t>(x_int8.size(0));
     TORCH_CHECK(T <= holder->capacity, "tokens exceed workspace capacity");
 
-    // 将调用方输入异步拷贝进对称堆的预设偏移区域，随后按 Heuristic BlockM 驱动图捕获或重放
-    auto copy_in = [&](uint64_t off, const torch::Tensor& src) {
+    // 将调用方输入异步拷贝进对称堆的预设偏移区域，并将 Shared Expert 所需的本地 x/scale 同步写入标准 HBM priv_base
+    auto copy_in = [&](uint8_t* dst_base, uint64_t off, const torch::Tensor& src) {
         if (src.numel() == 0) return;
         auto contig = src.contiguous();
-        aclError err = aclrtMemcpyAsync(holder->ws.local_base + off, contig.nbytes(),
+        aclError err = aclrtMemcpyAsync(dst_base + off, contig.nbytes(),
                                         contig.data_ptr(), contig.nbytes(),
                                         ACL_MEMCPY_DEVICE_TO_DEVICE, stream);
         TORCH_CHECK(err == ACL_SUCCESS, "aclrtMemcpyAsync copy_in failed (aclError=", static_cast<int>(err), ")");
     };
-    copy_in(holder->layout.off_input_x, x_int8.contiguous());
-    copy_in(holder->layout.off_input_scale, x_scale.contiguous());
-    copy_in(holder->layout.off_topk_idx, topk_idx.contiguous());
-    copy_in(holder->layout.off_topk_weights, topk_weights.contiguous());
+    copy_in(holder->ws.local_base, holder->layout.off_input_x, x_int8);
+    copy_in(holder->ws.local_base, holder->layout.off_input_scale, x_scale);
+    copy_in(holder->ws.local_base, holder->layout.off_topk_idx, topk_idx);
+    copy_in(holder->ws.local_base, holder->layout.off_topk_weights, topk_weights);
+    if (holder->ws.priv_base != nullptr && holder->ws.priv_base != holder->ws.local_base) {
+        copy_in(holder->ws.priv_base, holder->layout.off_input_x, x_int8);
+        copy_in(holder->ws.priv_base, holder->layout.off_input_scale, x_scale);
+    }
 
     uint32_t bm = ChooseHeuristicBlockM(
         T, holder->ws.num_ranks, holder->num_experts, holder->topk);
@@ -272,6 +276,7 @@ void PyLaunchW8A8GcMoe(
         T, holder->capacity, holder->topk, holder->hidden, holder->intermediate,
         bm, holder->ring_capacity, holder->num_shared_experts,
         pair.comm_aivs, pair.comp_aics, finalize_aivs, 500000000ULL);
+    args.tiling.priv_base_addr = reinterpret_cast<uint64_t>(holder->ws.priv_base);
 
     pair.Execute(args, stream, use_aclgraph);
 #else
@@ -295,9 +300,16 @@ std::string PyInspectWorkspaceState(std::shared_ptr<PyWorkspaceHolder> holder, u
     }
     aclrtSynchronizeDevice();
 
+    const uint8_t* priv_ptr = holder->ws.priv_base ? holder->ws.priv_base : holder->ws.local_base;
+    auto d2h_from = [&](const uint8_t* base, uint64_t off, void* dst, size_t bytes) -> bool {
+        if (!base || bytes == 0 || off + bytes > holder->layout.total_symm_bytes) return false;
+        return aclrtMemcpy(dst, bytes, base + off, bytes, ACL_MEMCPY_DEVICE_TO_HOST) == ACL_SUCCESS;
+    };
     auto d2h = [&](uint64_t off, void* dst, size_t bytes) -> bool {
-        if (bytes == 0 || off + bytes > holder->layout.total_symm_bytes) return false;
-        return aclrtMemcpy(dst, bytes, holder->ws.local_base + off, bytes, ACL_MEMCPY_DEVICE_TO_HOST) == ACL_SUCCESS;
+        return d2h_from(holder->ws.local_base, off, dst, bytes);
+    };
+    auto d2h_priv = [&](uint64_t off, void* dst, size_t bytes) -> bool {
+        return d2h_from(priv_ptr, off, dst, bytes);
     };
 
     std::ostringstream oss;
@@ -352,9 +364,14 @@ std::string PyInspectWorkspaceState(std::shared_ptr<PyWorkspaceHolder> holder, u
     d2h(holder->layout.off_input_scale, in_sc.data(), in_sc.size() * sizeof(float));
     d2h(holder->layout.off_topk_idx, topk_idx.data(), topk_idx.size() * sizeof(int32_t));
     d2h(holder->layout.off_topk_weights, topk_w.data(), topk_w.size() * sizeof(float));
+    std::vector<int8_t> priv_in_x(in_x_bytes, 0);
+    d2h_priv(holder->layout.off_input_x, priv_in_x.data(), priv_in_x.size());
+    int priv_in_x_max = 0;
+    for (int8_t v : priv_in_x) priv_in_x_max = std::max(priv_in_x_max, std::abs(static_cast<int>(v)));
     int in_x_max = 0;
     for (int8_t v : in_x) in_x_max = std::max(in_x_max, std::abs(static_cast<int>(v)));
     oss << "  input_x max_abs(first " << in_x_bytes << ")=" << in_x_max
+        << " priv_input_x max_abs=" << priv_in_x_max
         << " input_scale[0]=" << in_sc[0]
         << " topk_idx[0..3]=[" << topk_idx[0];
     for (uint32_t j = 1; j < std::min<uint32_t>(k, 4u); ++j) oss << "," << topk_idx[j];
@@ -367,10 +384,10 @@ std::string PyInspectWorkspaceState(std::shared_ptr<PyWorkspaceHolder> holder, u
     uint32_t ring_x_bytes = std::min<uint32_t>(H, 4096u);
     std::vector<int8_t> ring_x(ring_x_bytes, 0);
     d2h(holder->layout.off_outgoing_meta[0], &out_m0, sizeof(out_m0));
-    d2h(holder->layout.off_logical_descs, &desc0, sizeof(desc0));
-    d2h(holder->layout.off_ring_x, ring_x.data(), ring_x.size());
-    d2h(holder->layout.off_ring_scale, &ring_sc0, sizeof(float));
-    d2h(holder->layout.off_ring_meta, &ring_m0, sizeof(ring_m0));
+    d2h_priv(holder->layout.off_logical_descs, &desc0, sizeof(desc0));
+    d2h_priv(holder->layout.off_ring_x, ring_x.data(), ring_x.size());
+    d2h_priv(holder->layout.off_ring_scale, &ring_sc0, sizeof(float));
+    d2h_priv(holder->layout.off_ring_meta, &ring_m0, sizeof(ring_m0));
     int ring_x_max = 0;
     for (int8_t v : ring_x) ring_x_max = std::max(ring_x_max, std::abs(static_cast<int>(v)));
     oss << "  out_meta[0]=(pe=" << out_m0.src_pe << ",t=" << out_m0.src_token << ",slot=" << out_m0.topk_slot << ",w=" << out_m0.route_weight << ")"
@@ -378,22 +395,23 @@ std::string PyInspectWorkspaceState(std::shared_ptr<PyWorkspaceHolder> holder, u
         << " ring_x max_abs=" << ring_x_max << " ring_sc[0]=" << ring_sc0
         << " ring_meta[0]=(pe=" << ring_m0.src_pe << ",t=" << ring_m0.src_token << ",slot=" << ring_m0.topk_slot << ")\n";
 
+    uint32_t bm = ChooseHeuristicBlockM(T, P, holder->num_experts, k);
     uint64_t l2_off = holder->layout.off_l2_workspace;
-    uint64_t w1_out_bytes = AlignUpU64(static_cast<uint64_t>(128u) * 2ULL * I * sizeof(int32_t), 512ULL);
-    uint64_t mid_i8_bytes = AlignUpU64(static_cast<uint64_t>(128u) * I * sizeof(int8_t), 512ULL);
-    uint64_t mid_sc_bytes = AlignUpU64(static_cast<uint64_t>(128u) * sizeof(float), 512ULL);
+    uint64_t w1_out_bytes = AlignUpU64(static_cast<uint64_t>(bm) * 2ULL * I * sizeof(int32_t), 512ULL);
+    uint64_t mid_i8_bytes = AlignUpU64(static_cast<uint64_t>(bm) * I * sizeof(int8_t), 512ULL);
+    uint64_t mid_sc_bytes = AlignUpU64(static_cast<uint64_t>(bm) * sizeof(float), 512ULL);
     std::vector<int32_t> w1_row(2u * I, 0);
     std::vector<int8_t> mid_row(I, 0);
     std::vector<int32_t> w2_row(H, 0);
-    d2h(l2_off, w1_row.data(), w1_row.size() * sizeof(int32_t));
-    d2h(l2_off + w1_out_bytes, mid_row.data(), mid_row.size() * sizeof(int8_t));
-    d2h(l2_off + w1_out_bytes + mid_i8_bytes + mid_sc_bytes, w2_row.data(), w2_row.size() * sizeof(int32_t));
+    d2h_priv(l2_off, w1_row.data(), w1_row.size() * sizeof(int32_t));
+    d2h_priv(l2_off + w1_out_bytes, mid_row.data(), mid_row.size() * sizeof(int8_t));
+    d2h_priv(l2_off + w1_out_bytes + mid_i8_bytes + mid_sc_bytes, w2_row.data(), w2_row.size() * sizeof(int32_t));
     int64_t w1_max = 0, w2_max = 0;
     int mid_max = 0;
     for (int32_t v : w1_row) w1_max = std::max<int64_t>(w1_max, std::llabs(static_cast<long long>(v)));
     for (int8_t v : mid_row) mid_max = std::max(mid_max, std::abs(static_cast<int>(v)));
     for (int32_t v : w2_row) w2_max = std::max<int64_t>(w2_max, std::llabs(static_cast<long long>(v)));
-    oss << "  grp0_L2: w1_i32 max_abs=" << w1_max << " mid_i8 max_abs=" << mid_max << " w2_i32 max_abs=" << w2_max << "\n";
+    oss << "  grp0_L2(bm=" << bm << "): w1_i32 max_abs=" << w1_max << " mid_i8 max_abs=" << mid_max << " w2_i32 max_abs=" << w2_max << "\n";
 
     uint32_t has_shared = (holder->num_shared_experts > 0) ? 1u : 0u;
     uint32_t combine_slots = k + has_shared;

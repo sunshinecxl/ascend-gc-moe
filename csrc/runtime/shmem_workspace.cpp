@@ -68,7 +68,7 @@ void ShmemWorkspace::InitializeHeaderZero() const {
 }
 
 void ShmemWorkspace::Destroy(bool collective) {
-    if (!local_base && !owns_shmem) {
+    if (!local_base && !priv_base && !owns_shmem) {
         total_bytes = 0;
         peer_bases.clear();
         return;
@@ -82,6 +82,10 @@ void ShmemWorkspace::Destroy(bool collective) {
     if (collective && local_base != nullptr) {
         aclshmem_barrier_all();
     }
+    if (priv_base != nullptr) {
+        aclrtFree(priv_base);
+        priv_base = nullptr;
+    }
     if (local_base != nullptr) {
         aclshmem_free(local_base);
         local_base = nullptr;
@@ -92,6 +96,10 @@ void ShmemWorkspace::Destroy(bool collective) {
     }
 #elif defined(ASCENDC_CPU_DEBUG)
     (void)collective;
+    if (priv_base != nullptr) {
+        AscendC::GmFree(priv_base);
+        priv_base = nullptr;
+    }
     if (local_base != nullptr) {
         AscendC::GmFree(local_base);
         local_base = nullptr;
@@ -99,6 +107,10 @@ void ShmemWorkspace::Destroy(bool collective) {
     owns_shmem = false;
 #else
     (void)collective;
+    if (priv_base != nullptr) {
+        std::free(priv_base);
+        priv_base = nullptr;
+    }
     if (local_base != nullptr) {
         std::free(local_base);
         local_base = nullptr;
@@ -172,6 +184,17 @@ ShmemWorkspace CreateShmemWorkspace(
             throw std::runtime_error("aclshmem_malloc failed");
         }
         ws.local_base = static_cast<uint8_t*>(ptr);
+        void* priv_ptr = nullptr;
+        aclError priv_err = aclrtMalloc(&priv_ptr, symm_bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+        if (priv_err != ACL_SUCCESS || !priv_ptr) {
+            throw std::runtime_error("aclrtMalloc priv_base failed (aclError=" + std::to_string(priv_err) + ")");
+        }
+        aclError clr_err = aclrtMemset(priv_ptr, symm_bytes, 0, symm_bytes);
+        if (clr_err != ACL_SUCCESS) {
+            aclrtFree(priv_ptr);
+            throw std::runtime_error("aclrtMemset priv_base failed (aclError=" + std::to_string(clr_err) + ")");
+        }
+        ws.priv_base = static_cast<uint8_t*>(priv_ptr);
         aclshmem_barrier_all();
 
         for (int pe = 0; pe < world_size; ++pe) {
@@ -191,14 +214,23 @@ ShmemWorkspace CreateShmemWorkspace(
     (void)unique_id_bytes;
 #if defined(ASCENDC_CPU_DEBUG)
     ws.local_base = static_cast<uint8_t*>(AscendC::GmAlloc(symm_bytes));
+    ws.priv_base = static_cast<uint8_t*>(AscendC::GmAlloc(symm_bytes));
 #else
     void* mem = nullptr;
     if (posix_memalign(&mem, 512, symm_bytes) != 0 || !mem) {
         throw std::runtime_error("posix_memalign failed for symm workspace");
     }
     ws.local_base = static_cast<uint8_t*>(mem);
+    void* priv_mem = nullptr;
+    if (posix_memalign(&priv_mem, 512, symm_bytes) != 0 || !priv_mem) {
+        std::free(ws.local_base);
+        ws.local_base = nullptr;
+        throw std::runtime_error("posix_memalign failed for priv workspace");
+    }
+    ws.priv_base = static_cast<uint8_t*>(priv_mem);
 #endif
     std::memset(ws.local_base, 0, symm_bytes);
+    std::memset(ws.priv_base, 0, symm_bytes);
     ws.peer_bases[rank] = reinterpret_cast<uint64_t>(ws.local_base);
 #endif
     return ws;

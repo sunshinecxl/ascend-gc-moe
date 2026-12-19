@@ -318,11 +318,16 @@ struct MultiRankHarness {
         for (uint32_t r = 0; r < P; ++r) {
             uint32_t T = static_cast<uint32_t>(x_scale_all[r].size());
             uint8_t* base = workspaces[r].local_base;
+            uint8_t* pbase = workspaces[r].priv_base ? workspaces[r].priv_base : base;
             if (T > 0) {
                 std::memcpy(base + layout.off_input_x, x_all[r].data(), static_cast<size_t>(T) * H);
                 std::memcpy(base + layout.off_input_scale, x_scale_all[r].data(), static_cast<size_t>(T) * sizeof(float));
                 std::memcpy(base + layout.off_topk_idx, topk_idx_all[r].data(), static_cast<size_t>(T) * k * sizeof(int32_t));
                 std::memcpy(base + layout.off_topk_weights, topk_w_all[r].data(), static_cast<size_t>(T) * k * sizeof(float));
+                if (pbase != base) {
+                    std::memcpy(pbase + layout.off_input_x, x_all[r].data(), static_cast<size_t>(T) * H);
+                    std::memcpy(pbase + layout.off_input_scale, x_scale_all[r].data(), static_cast<size_t>(T) * sizeof(float));
+                }
             }
             y_out[r].assign(static_cast<size_t>(T) * H, 0);
 
@@ -357,6 +362,7 @@ struct MultiRankHarness {
 #endif
             layout.FillTiling(args[r].tiling, P, r, E, T, capacity, k, H, I,
                               block_m, ring_cap, has_shared, comm_aivs, comp_groups, finalize_aivs, 0);
+            args[r].tiling.priv_base_addr = reinterpret_cast<uint64_t>(pbase);
             args[r].tiling_gm = base + layout.off_tiling;
             std::memcpy(args[r].tiling_gm, &args[r].tiling, sizeof(AscendGCMoeTiling));
         }

@@ -11,7 +11,8 @@ struct ShmemWorkspace {
     int32_t device_id = -1;              // 绑定的 NPU 设备 ID（确保销毁时上下文正确）
     uint32_t my_pe = 0;                  // 当前 Rank（物理/逻辑 Die 编号）
     uint32_t num_ranks = 1;              // EP 世界规模
-    uint8_t* local_base = nullptr;       // 本卡对称堆基址
+    uint8_t* local_base = nullptr;       // 本卡对称堆基址（cann-shmem 分配，供跨 Die 访问）
+    uint8_t* priv_base = nullptr;        // 本卡独占的标准本地 HBM 基址（aclrtMalloc，供 AIC/Fixpipe/Ring 安全访问）
     size_t total_bytes = 0;              // 对称堆总字节数
     bool owns_shmem = false;             // 是否持有 shmem 运行时生命周期
     std::vector<uint64_t> peer_bases;    // 所有对等 Rank 的直接访问基址映射表

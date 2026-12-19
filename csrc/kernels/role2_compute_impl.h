@@ -43,11 +43,12 @@ public:
 
         if ASCEND_IS_AIC {
             // AIC 严格片上容量预算：L1=64KB(<<512KB), L0A=16KB(<<64KB), L0B=16KB(<<64KB), L0C=32KB(<<128KB)
-            pipe_.InitBuffer(l1_a_buf_, 32 * 1024);
-            pipe_.InitBuffer(l1_b_buf_, 32 * 1024);
-            pipe_.InitBuffer(l0a_buf_, 16 * 1024);
-            pipe_.InitBuffer(l0b_buf_, 16 * 1024);
-            pipe_.InitBuffer(l0c_buf_, 32 * 1024);
+            // 使用标准 TQue<TPosition::..., 1> 绑定 CANN 9.2.0 dav-c220-cube 所需的全部 HardEvent 同步对
+            pipe_.InitBuffer(in_que_a1_, 1, 32 * 1024);
+            pipe_.InitBuffer(in_que_b1_, 1, 32 * 1024);
+            pipe_.InitBuffer(in_que_a2_, 1, 16 * 1024);
+            pipe_.InitBuffer(in_que_b2_, 1, 16 * 1024);
+            pipe_.InitBuffer(out_que_co1_, 1, 32 * 1024);
         } else {
             // AIV 严格 UB 容量预算：32KB VECIN + 48KB VECCALC + 1KB 私有 mid_scale + 32KB VECOUT = 113KB（<< 192KB 上限）
             // 严格区分 VECIN/VECCALC/VECOUT 以满足 CANN 9.2.0 DataCopy TPosition 约束，并消除双 AIV 写 GM mid_scale 的 64B 伪共享
@@ -60,6 +61,7 @@ public:
 
     __aicore__ inline void Process() {
         __gm__ AscendSymmHeader* hdr = GetLocalHeader(symm_base_);
+        GM_ADDR priv_base = GetPrivBase(symm_base_, tiling_);
         const uint32_t parity = static_cast<uint32_t>(GcLoadSignal(&hdr->recv_parity) & 1LL);
         const int64_t epoch = GcLoadSignal(&hdr->role3_epoch) + 1;
         // 核启动前失效 Scalar DCache，防止 Phase A 读取到 Host 异步拷贝前的旧 local_sc 缓存
@@ -72,8 +74,8 @@ public:
         const uint32_t T = tiling_.tokens_this_rank;
         const uint32_t ring_cap = tiling_.ring_capacity;
 
-        // 每个计算核组独享的 L2 Handoff 缓冲区（Cube 写 int32 累加和，组内 AIV 读取并反量化）
-        GM_ADDR l2_grp = symm_base_ + tiling_.off_l2_workspace +
+        // 每个计算核组独享的 L2 Handoff 缓冲区（位于标准本地 HBM priv_base，避免 Fixpipe 直写 IPC 映射显存异常）
+        GM_ADDR l2_grp = priv_base + tiling_.off_l2_workspace +
                          static_cast<uint64_t>(comp_group_id_) * tiling_.l2_group_stride_bytes;
         uint64_t w1_out_bytes = AlignUpU64(static_cast<uint64_t>(B_M) * 2ULL * I * sizeof(int32_t), 512ULL);
         uint64_t mid_i8_bytes = AlignUpU64(static_cast<uint64_t>(B_M) * I * sizeof(int8_t), 512ULL);
@@ -88,8 +90,8 @@ public:
         // Phase A：零拷贝 Shared Expert 抢跑（利用 Role 1 执行 Tag-1 跨卡屏障的阴影窗口）
         // =========================================================================
         if (tiling_.num_shared_experts > 0 && w1_shared_nz_ != nullptr && T > 0) {
-            __gm__ const int8_t* local_x = reinterpret_cast<__gm__ const int8_t*>(symm_base_ + tiling_.off_input_x);
-            __gm__ const float* local_sc = reinterpret_cast<__gm__ const float*>(symm_base_ + tiling_.off_input_scale);
+            __gm__ const int8_t* local_x = reinterpret_cast<__gm__ const int8_t*>(priv_base + tiling_.off_input_x);
+            __gm__ const float* local_sc = reinterpret_cast<__gm__ const float*>(priv_base + tiling_.off_input_scale);
             __gm__ uint16_t* combine_local = reinterpret_cast<__gm__ uint16_t*>(
                 symm_base_ + tiling_.off_combine_buf[parity]);
             const uint32_t combine_slots = k + 1u;
@@ -192,11 +194,11 @@ public:
         const uint32_t n_blocks = static_cast<uint32_t>(ctrl);
 
         __gm__ const LogicalBlockDesc* descs = reinterpret_cast<__gm__ const LogicalBlockDesc*>(
-            symm_base_ + tiling_.off_logical_descs);
-        __gm__ const int8_t* ring_x = reinterpret_cast<__gm__ const int8_t*>(symm_base_ + tiling_.off_ring_x);
-        __gm__ const float* ring_scale = reinterpret_cast<__gm__ const float*>(symm_base_ + tiling_.off_ring_scale);
+            priv_base + tiling_.off_logical_descs);
+        __gm__ const int8_t* ring_x = reinterpret_cast<__gm__ const int8_t*>(priv_base + tiling_.off_ring_x);
+        __gm__ const float* ring_scale = reinterpret_cast<__gm__ const float*>(priv_base + tiling_.off_ring_scale);
         __gm__ const RoutedTokenMeta* ring_meta = reinterpret_cast<__gm__ const RoutedTokenMeta*>(
-            symm_base_ + tiling_.off_ring_meta);
+            priv_base + tiling_.off_ring_meta);
         const uint32_t combine_slots = k + (tiling_.num_shared_experts > 0 ? 1u : 0u);
 
         for (uint32_t logical_idx = comp_group_id_; logical_idx < n_blocks; logical_idx += num_comp_groups_) {
@@ -308,10 +310,6 @@ private:
         uint32_t H,
         uint32_t I) {
         if ASCEND_IS_AIC {
-        auto a_l1 = l1_a_buf_.Get<int8_t>();
-        auto b_l1 = l1_b_buf_.Get<int8_t>();
-        auto c_l0c = l0c_buf_.Get<int32_t>();
-
         const uint32_t n_pairs = I / 16u;
         const uint32_t k_blocks = H / 32u;
         const __gm__ int8_t* exp_w = w1_nz + static_cast<uint64_t>(expert_idx) * (2u * I) * H;
@@ -325,83 +323,116 @@ private:
 
             for (uint32_t np = 0; np < n_pairs; ++np) {
                 const __gm__ int8_t* w_slice = exp_w + static_cast<uint64_t>(np) * k_blocks * 2u * 16u * 32u;
+                auto c_l0c = out_que_co1_.AllocTensor<int32_t>();
                 // 按单分形宽度（k_step=32）沿 K 维累乘：行主序 a_l1[16, 32] 在内存上天然等价于单个 INT8 ZZ 分形
                 bool first_k = true;
                 for (uint32_t k0 = 0; k0 < H; k0 += k_step) {
-                    // 搬运 A[16, 32] -> L1（尾部超出 valid_m 的填充行安全钳位回有效行）
+                    auto a_l1 = in_que_a1_.AllocTensor<int8_t>();
+                    auto b_l1 = in_que_b1_.AllocTensor<int8_t>();
+                    // 搬运 A[16, 32] -> L1（使用 32B DataBlock 单位的 DataCopyParams，尾部填充行钳位回有效行）
                     for (uint32_t r = 0; r < m_tile; ++r) {
                         uint32_t src_r = (r < m_valid_tile) ? (m0 + r) : m0;
-                        GcCopyGmToUb(a_l1[r * k_step], x_block + static_cast<uint64_t>(src_r) * H + k0, k_step);
+                        GcCopyGmToL1(a_l1[r * k_step], x_block + static_cast<uint64_t>(src_r) * H + k0, k_step);
                     }
                     // 一次连续突发搬运 Gate+Up FRACTAL_NZ 切片 [1, 2, 16, 32] (1024B) -> L1
                     uint32_t kb0 = k0 / k_step;
-                    GcCopyGmToUb(b_l1, w_slice + static_cast<uint64_t>(kb0) * 1024u, 1024u);
+                    GcCopyGmToL1(b_l1, w_slice + static_cast<uint64_t>(kb0) * 1024u, 1024u);
 
+                    in_que_a1_.EnQue(a_l1);
+                    in_que_b1_.EnQue(b_l1);
+                    auto a_l1_ready = in_que_a1_.DeQue<int8_t>();
+                    auto b_l1_ready = in_que_b1_.DeQue<int8_t>();
+
+                    auto a_l0a = in_que_a2_.AllocTensor<int8_t>();
+                    auto b_l0b = in_que_b2_.AllocTensor<int8_t>();
 #if defined(HOST_NATIVE_SIM)
+                    std::memcpy(a_l0a.GetPhyAddr(), a_l1_ready.GetPhyAddr(), m_tile * k_step);
+                    std::memcpy(b_l0b.GetPhyAddr(), b_l1_ready.GetPhyAddr(), 1024u);
+                    in_que_a2_.EnQue(a_l0a);
+                    in_que_b2_.EnQue(b_l0b);
+                    in_que_a1_.FreeTensor(a_l1_ready);
+                    in_que_b1_.FreeTensor(b_l1_ready);
+
+                    auto a_l0a_ready = in_que_a2_.DeQue<int8_t>();
+                    auto b_l0b_ready = in_que_b2_.DeQue<int8_t>();
                     AscendC::MmadFractalNZInt8(
-                        c_l0c.GetPhyAddr(), a_l1.GetPhyAddr(), b_l1.GetPhyAddr(),
+                        c_l0c.GetPhyAddr(), a_l0a_ready.GetPhyAddr(), b_l0b_ready.GetPhyAddr(),
                         m_tile, 32u, k_step, k_step, !first_k);
+                    in_que_a2_.FreeTensor(a_l0a_ready);
+                    in_que_b2_.FreeTensor(b_l0b_ready);
 #else
-                    AscendC::PipeBarrier<PIPE_ALL>();
-                    auto a_l0a = l0a_buf_.Get<int8_t>();
-                    auto b_l0b = l0b_buf_.Get<int8_t>();
-                    AscendC::LoadData2DParams load_a{};
+                    AscendC::LoadData2DParams load_a;
                     load_a.startIndex = 0;
                     load_a.repeatTimes = 1;
                     load_a.srcStride = 1;
+                    load_a.sid = 0;
                     load_a.dstGap = 0;
                     load_a.ifTranspose = false;
-                    AscendC::LoadData(a_l0a, a_l1, load_a);
+                    load_a.addrMode = false;
+                    AscendC::LoadData(a_l0a, a_l1_ready, load_a);
 
-                    AscendC::LoadData2DParams load_b{};
+                    AscendC::LoadData2DParams load_b;
                     load_b.startIndex = 0;
                     load_b.repeatTimes = 2;
                     load_b.srcStride = 1;
+                    load_b.sid = 0;
                     load_b.dstGap = 0;
                     load_b.ifTranspose = false;
-                    AscendC::LoadData(b_l0b, b_l1, load_b);
+                    load_b.addrMode = false;
+                    AscendC::LoadData(b_l0b, b_l1_ready, load_b);
 
-                    AscendC::PipeBarrier<PIPE_ALL>();
-                    AscendC::MmadParams mp{};
+                    in_que_a2_.EnQue(a_l0a);
+                    in_que_b2_.EnQue(b_l0b);
+                    in_que_a1_.FreeTensor(a_l1_ready);
+                    in_que_b1_.FreeTensor(b_l1_ready);
+
+                    auto a_l0a_ready = in_que_a2_.DeQue<int8_t>();
+                    auto b_l0b_ready = in_que_b2_.DeQue<int8_t>();
+                    AscendC::MmadParams mp;
                     mp.m = m_tile;
                     mp.n = 32u;
                     mp.k = k_step;
                     mp.cmatrixInitVal = first_k;
-                    mp.isBias = false;
-                    AscendC::Mmad(c_l0c, a_l0a, b_l0b, mp);
-                    // 防止下一轮 k0 迭代的 LoadData 在 PIPE_M 完成前覆盖 L0A/L0B
-                    AscendC::PipeBarrier<PIPE_ALL>();
+                    mp.cmatrixSource = false;
+                    AscendC::Mmad(c_l0c, a_l0a_ready, b_l0b_ready, mp);
+                    in_que_a2_.FreeTensor(a_l0a_ready);
+                    in_que_b2_.FreeTensor(b_l0b_ready);
 #endif
                     first_k = false;
                 }
 
+                out_que_co1_.EnQue<int32_t>(c_l0c);
+                auto c_ready = out_que_co1_.DeQue<int32_t>();
 #if defined(HOST_NATIVE_SIM)
                 for (uint32_t r = 0; r < m_valid_tile; ++r) {
                     __gm__ int32_t* out_row = w1_i32_out + static_cast<uint64_t>(m0 + r) * (2u * I) + np * 32u;
-                    const int32_t* c_row = c_l0c.GetPhyAddr() + r * 32u;
+                    const int32_t* c_row = c_ready.GetPhyAddr() + r * 32u;
                     for (uint32_t col = 0; col < 32u; ++col) {
                         out_row[col] = c_row[col];
                     }
                 }
 #else
-                AscendC::PipeBarrier<PIPE_ALL>();
                 AscendC::GlobalTensor<int32_t> dst_gt;
-                // FixPipe 将 L0C 中的 INT32 累加结果做随路 NZ2ND 写回 L2 暂存区，随后由 AIV 执行反量化与 SwiGLU
+                // FixPipe 将 L0C 中的 INT32 累加结果做随路 NZ2ND 写回标准本地 HBM 暂存区，显式指定 QuantMode_t::NoQuant
                 dst_gt.SetGlobalBuffer(w1_i32_out +
                     static_cast<uint64_t>(m0) * (2u * I) + np * 32u, m_tile * (2u * I));
-                AscendC::FixpipeParamsV220 fp{};
+                AscendC::FixpipeParamsV220 fp;
                 fp.nSize = 32u;
                 fp.mSize = m_tile;
-                fp.srcStride = 16u;
+                fp.srcStride = m_tile;
                 fp.dstStride = 2u * I;
+                fp.quantPre = AscendC::QuantMode_t::NoQuant;
+                fp.reluEn = false;
+                fp.isChannelSplit = false;
                 fp.ndNum = 1;
                 fp.srcNdStride = 0;
                 fp.dstNdStride = 0;
-                AscendC::Fixpipe<int32_t, int32_t, AscendC::CFG_ROW_MAJOR>(dst_gt, c_l0c, fp);
-                AscendC::PipeBarrier<PIPE_ALL>();
+                AscendC::Fixpipe<int32_t, int32_t, AscendC::CFG_ROW_MAJOR>(dst_gt, c_ready, fp);
 #endif
+                out_que_co1_.FreeTensor(c_ready);
             }
         }
+        AscendC::PipeBarrier<PIPE_ALL>();
         }
     }
 
@@ -499,10 +530,6 @@ private:
         uint32_t H,
         uint32_t I) {
         if ASCEND_IS_AIC {
-        auto a_l1 = l1_a_buf_.Get<int8_t>();
-        auto b_l1 = l1_b_buf_.Get<int8_t>();
-        auto c_l0c = l0c_buf_.Get<int32_t>();
-
         const uint32_t h_pairs = H / 32u;
         const uint32_t k_blocks = I / 32u;
         const __gm__ int8_t* exp_w = w2_nz + static_cast<uint64_t>(expert_idx) * H * I;
@@ -515,78 +542,111 @@ private:
 
             for (uint32_t hp = 0; hp < h_pairs; ++hp) {
                 const __gm__ int8_t* w_slice = exp_w + static_cast<uint64_t>(hp) * k_blocks * 2u * 16u * 32u;
+                auto c_l0c = out_que_co1_.AllocTensor<int32_t>();
                 bool first_k = true;
                 for (uint32_t k0 = 0; k0 < I; k0 += k_step) {
+                    auto a_l1 = in_que_a1_.AllocTensor<int8_t>();
+                    auto b_l1 = in_que_b1_.AllocTensor<int8_t>();
                     for (uint32_t r = 0; r < m_tile; ++r) {
                         uint32_t src_r = (r < m_valid_tile) ? (m0 + r) : m0;
-                        GcCopyGmToUb(a_l1[r * k_step], mid_int8 + static_cast<uint64_t>(src_r) * I + k0, k_step);
+                        GcCopyGmToL1(a_l1[r * k_step], mid_int8 + static_cast<uint64_t>(src_r) * I + k0, k_step);
                     }
                     uint32_t kb0 = k0 / k_step;
-                    GcCopyGmToUb(b_l1, w_slice + static_cast<uint64_t>(kb0) * 1024u, 1024u);
+                    GcCopyGmToL1(b_l1, w_slice + static_cast<uint64_t>(kb0) * 1024u, 1024u);
 
+                    in_que_a1_.EnQue(a_l1);
+                    in_que_b1_.EnQue(b_l1);
+                    auto a_l1_ready = in_que_a1_.DeQue<int8_t>();
+                    auto b_l1_ready = in_que_b1_.DeQue<int8_t>();
+
+                    auto a_l0a = in_que_a2_.AllocTensor<int8_t>();
+                    auto b_l0b = in_que_b2_.AllocTensor<int8_t>();
 #if defined(HOST_NATIVE_SIM)
+                    std::memcpy(a_l0a.GetPhyAddr(), a_l1_ready.GetPhyAddr(), m_tile * k_step);
+                    std::memcpy(b_l0b.GetPhyAddr(), b_l1_ready.GetPhyAddr(), 1024u);
+                    in_que_a2_.EnQue(a_l0a);
+                    in_que_b2_.EnQue(b_l0b);
+                    in_que_a1_.FreeTensor(a_l1_ready);
+                    in_que_b1_.FreeTensor(b_l1_ready);
+
+                    auto a_l0a_ready = in_que_a2_.DeQue<int8_t>();
+                    auto b_l0b_ready = in_que_b2_.DeQue<int8_t>();
                     AscendC::MmadFractalNZInt8(
-                        c_l0c.GetPhyAddr(), a_l1.GetPhyAddr(), b_l1.GetPhyAddr(),
+                        c_l0c.GetPhyAddr(), a_l0a_ready.GetPhyAddr(), b_l0b_ready.GetPhyAddr(),
                         m_tile, 32u, k_step, k_step, !first_k);
+                    in_que_a2_.FreeTensor(a_l0a_ready);
+                    in_que_b2_.FreeTensor(b_l0b_ready);
 #else
-                    AscendC::PipeBarrier<PIPE_ALL>();
-                    auto a_l0a = l0a_buf_.Get<int8_t>();
-                    auto b_l0b = l0b_buf_.Get<int8_t>();
-                    AscendC::LoadData2DParams load_a{};
+                    AscendC::LoadData2DParams load_a;
                     load_a.startIndex = 0;
                     load_a.repeatTimes = 1;
                     load_a.srcStride = 1;
+                    load_a.sid = 0;
                     load_a.dstGap = 0;
                     load_a.ifTranspose = false;
-                    AscendC::LoadData(a_l0a, a_l1, load_a);
+                    load_a.addrMode = false;
+                    AscendC::LoadData(a_l0a, a_l1_ready, load_a);
 
-                    AscendC::LoadData2DParams load_b{};
+                    AscendC::LoadData2DParams load_b;
                     load_b.startIndex = 0;
                     load_b.repeatTimes = 2;
                     load_b.srcStride = 1;
+                    load_b.sid = 0;
                     load_b.dstGap = 0;
                     load_b.ifTranspose = false;
-                    AscendC::LoadData(b_l0b, b_l1, load_b);
+                    load_b.addrMode = false;
+                    AscendC::LoadData(b_l0b, b_l1_ready, load_b);
 
-                    AscendC::PipeBarrier<PIPE_ALL>();
-                    AscendC::MmadParams mp{};
+                    in_que_a2_.EnQue(a_l0a);
+                    in_que_b2_.EnQue(b_l0b);
+                    in_que_a1_.FreeTensor(a_l1_ready);
+                    in_que_b1_.FreeTensor(b_l1_ready);
+
+                    auto a_l0a_ready = in_que_a2_.DeQue<int8_t>();
+                    auto b_l0b_ready = in_que_b2_.DeQue<int8_t>();
+                    AscendC::MmadParams mp;
                     mp.m = m_tile;
                     mp.n = 32u;
                     mp.k = k_step;
                     mp.cmatrixInitVal = first_k;
-                    mp.isBias = false;
-                    AscendC::Mmad(c_l0c, a_l0a, b_l0b, mp);
-                    // 防止下一轮 k0 迭代的 LoadData 在 PIPE_M 完成前覆盖 L0A/L0B
-                    AscendC::PipeBarrier<PIPE_ALL>();
+                    mp.cmatrixSource = false;
+                    AscendC::Mmad(c_l0c, a_l0a_ready, b_l0b_ready, mp);
+                    in_que_a2_.FreeTensor(a_l0a_ready);
+                    in_que_b2_.FreeTensor(b_l0b_ready);
 #endif
                     first_k = false;
                 }
 
+                out_que_co1_.EnQue<int32_t>(c_l0c);
+                auto c_ready = out_que_co1_.DeQue<int32_t>();
 #if defined(HOST_NATIVE_SIM)
                 for (uint32_t r = 0; r < m_valid_tile; ++r) {
                     __gm__ int32_t* out_row = w2_i32_out + static_cast<uint64_t>(m0 + r) * H + hp * 32u;
-                    const int32_t* c_row = c_l0c.GetPhyAddr() + r * 32u;
+                    const int32_t* c_row = c_ready.GetPhyAddr() + r * 32u;
                     for (uint32_t col = 0; col < 32u; ++col) {
                         out_row[col] = c_row[col];
                     }
                 }
 #else
-                AscendC::PipeBarrier<PIPE_ALL>();
                 AscendC::GlobalTensor<int32_t> dst_gt;
                 dst_gt.SetGlobalBuffer(w2_i32_out + static_cast<uint64_t>(m0) * H + hp * 32u, m_tile * H);
-                AscendC::FixpipeParamsV220 fp{};
+                AscendC::FixpipeParamsV220 fp;
                 fp.nSize = 32u;
                 fp.mSize = m_tile;
-                fp.srcStride = 16u;
+                fp.srcStride = m_tile;
                 fp.dstStride = H;
+                fp.quantPre = AscendC::QuantMode_t::NoQuant;
+                fp.reluEn = false;
+                fp.isChannelSplit = false;
                 fp.ndNum = 1;
                 fp.srcNdStride = 0;
                 fp.dstNdStride = 0;
-                AscendC::Fixpipe<int32_t, int32_t, AscendC::CFG_ROW_MAJOR>(dst_gt, c_l0c, fp);
-                AscendC::PipeBarrier<PIPE_ALL>();
+                AscendC::Fixpipe<int32_t, int32_t, AscendC::CFG_ROW_MAJOR>(dst_gt, c_ready, fp);
 #endif
+                out_que_co1_.FreeTensor(c_ready);
             }
         }
+        AscendC::PipeBarrier<PIPE_ALL>();
         }
     }
 
@@ -604,11 +664,11 @@ private:
     uint32_t num_comp_groups_ = 20;
 
     AscendC::TPipe pipe_;
-    AscendC::TBuf<AscendC::TPosition::A1> l1_a_buf_;
-    AscendC::TBuf<AscendC::TPosition::B1> l1_b_buf_;
-    AscendC::TBuf<AscendC::TPosition::A2> l0a_buf_;
-    AscendC::TBuf<AscendC::TPosition::B2> l0b_buf_;
-    AscendC::TBuf<AscendC::TPosition::CO1> l0c_buf_;
+    AscendC::TQue<AscendC::TPosition::A1, 1> in_que_a1_;
+    AscendC::TQue<AscendC::TPosition::B1, 1> in_que_b1_;
+    AscendC::TQue<AscendC::TPosition::A2, 1> in_que_a2_;
+    AscendC::TQue<AscendC::TPosition::B2, 1> in_que_b2_;
+    AscendC::TQue<AscendC::TPosition::CO1, 1> out_que_co1_;
     AscendC::TBuf<AscendC::TPosition::VECIN> ub_in_buf_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub_calc_buf_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub_mid_scale_buf_;

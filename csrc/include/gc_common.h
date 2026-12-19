@@ -105,6 +105,7 @@ struct alignas(64) AscendGCMoeTiling {
     uint64_t off_combine_buf[2];
     uint64_t l2_group_stride_bytes;
     uint64_t total_symm_bytes;
+    uint64_t priv_base_addr;      // 本 Die 独占的标准本地 HBM 工作区基址（aclrtMalloc），规避 AIC/Fixpipe 直访 IPC 映射地址异常
 };
 static_assert(sizeof(AscendGCMoeTiling) % 64 == 0, "AscendGCMoeTiling size must be a multiple of 64B cachelines");
 
@@ -134,6 +135,13 @@ __aicore__ inline GM_ADDR GetPeerBase(__gm__ const AscendSymmHeader* local_hdr, 
 
 __aicore__ inline __gm__ AscendSymmHeader* GetPeerHeader(__gm__ const AscendSymmHeader* local_hdr, uint32_t pe) {
     return reinterpret_cast<__gm__ AscendSymmHeader*>(GetPeerBase(local_hdr, pe));
+}
+
+// 获取本 Die 独占的标准本地 HBM 基址（若未单独分配则回退至 symm_base）
+__aicore__ inline GM_ADDR GetPrivBase(GM_ADDR symm_base, const AscendGCMoeTiling& tiling) {
+    return (tiling.priv_base_addr != 0ULL)
+        ? reinterpret_cast<GM_ADDR>(static_cast<uintptr_t>(tiling.priv_base_addr))
+        : symm_base;
 }
 
 __aicore__ inline uint32_t AlignUpU32(uint32_t v, uint32_t align) {
@@ -375,6 +383,7 @@ struct AscendSymmLayout {
         t.off_combine_buf[1] = off_combine_buf[1];
         t.l2_group_stride_bytes = l2_group_stride_bytes;
         t.total_symm_bytes = total_symm_bytes;
+        t.priv_base_addr = 0;
     }
 };
 

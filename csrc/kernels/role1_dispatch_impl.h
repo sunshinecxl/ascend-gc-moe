@@ -28,6 +28,7 @@ public:
     __aicore__ inline void Process() {
         if ASCEND_IS_AIV {
         __gm__ AscendSymmHeader* hdr = GetLocalHeader(symm_base_);
+        GM_ADDR priv_base = GetPrivBase(symm_base_, tiling_);
         const uint32_t parity = static_cast<uint32_t>(GcLoadSignal(&hdr->recv_parity) & 1LL);
         const int64_t epoch = GcLoadSignal(&hdr->role3_epoch) + 1;
         // 核启动前失效 Scalar DCache，防止读取到 Host 异步拷贝前的旧 topk_idx / topk_weights 缓存
@@ -125,8 +126,8 @@ public:
         // Tag-1 同步完成后刷回/失效 Scalar DCache，保证对等节点路由元数据可见
         GcFlushScalarCache(symm_base_);
 
-        // 步骤 3：在本地构建逻辑计算块描述符队列（comm_id == 0 生成后唤醒 Role 2）
-        __gm__ LogicalBlockDesc* descs = reinterpret_cast<__gm__ LogicalBlockDesc*>(symm_base_ + tiling_.off_logical_descs);
+        // 步骤 3：在本地标准 HBM 构建逻辑计算块描述符队列（comm_id == 0 生成后唤醒 Role 2）
+        __gm__ LogicalBlockDesc* descs = reinterpret_cast<__gm__ LogicalBlockDesc*>(priv_base + tiling_.off_logical_descs);
         if (comm_id_ == 0) {
             uint32_t n_blocks = 0;
             for (uint32_t loc_e = 0; loc_e < e_local; ++loc_e) {
@@ -156,9 +157,9 @@ public:
         GcFlushScalarCache(symm_base_);
 
         const uint32_t n_blocks = static_cast<uint32_t>(GcLoadSignal(&hdr->total_logical_blocks) & 0xFFFFFFFFLL);
-        __gm__ int8_t* ring_x = reinterpret_cast<__gm__ int8_t*>(symm_base_ + tiling_.off_ring_x);
-        __gm__ float* ring_scale = reinterpret_cast<__gm__ float*>(symm_base_ + tiling_.off_ring_scale);
-        __gm__ RoutedTokenMeta* ring_meta = reinterpret_cast<__gm__ RoutedTokenMeta*>(symm_base_ + tiling_.off_ring_meta);
+        __gm__ int8_t* ring_x = reinterpret_cast<__gm__ int8_t*>(priv_base + tiling_.off_ring_x);
+        __gm__ float* ring_scale = reinterpret_cast<__gm__ float*>(priv_base + tiling_.off_ring_scale);
+        __gm__ RoutedTokenMeta* ring_meta = reinterpret_cast<__gm__ RoutedTokenMeta*>(priv_base + tiling_.off_ring_meta);
 
         const bool p_is_pow2 = (P & (P - 1u)) == 0u;
         constexpr uint32_t kCopyChunkBytes = 16u * 1024u;

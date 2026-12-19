@@ -118,6 +118,7 @@ __aicore__ inline AscendGCMoeTiling LoadTilingFromGm(GM_ADDR tiling_gm) {
     t.off_combine_buf[1] = src->off_combine_buf[1];
     t.l2_group_stride_bytes = src->l2_group_stride_bytes;
     t.total_symm_bytes = src->total_symm_bytes;
+    t.priv_base_addr = src->priv_base_addr;
     return t;
 }
 
@@ -257,6 +258,24 @@ __aicore__ inline void GcCopyGmToUb(
     AscendC::DataCopy(dst_ub, src_gt, count);
     AscendC::PipeBarrier<PIPE_ALL>();
 #endif
+}
+
+// Cube 专用 GM -> L1 搬运原语：使用 32B DataBlock 单位的 DataCopyParams，
+// 避免调用面向 VECIN 的 1D DataCopy(calCount) 重载且不插入干扰 TQue 事件流的 PIPE_ALL 屏障。
+template <typename T>
+__aicore__ inline void GcCopyGmToL1(
+    AscendC::LocalTensor<T> dst_l1,
+    __gm__ const T* src_gm,
+    uint32_t count) {
+    const uint16_t block_len = static_cast<uint16_t>((count * sizeof(T)) / 32u);
+    AscendC::GlobalTensor<T> src_gt;
+    src_gt.SetGlobalBuffer(const_cast<__gm__ T*>(src_gm), count);
+    AscendC::DataCopyParams copy_params;
+    copy_params.blockCount = 1;
+    copy_params.blockLen = block_len;
+    copy_params.srcStride = 0;
+    copy_params.dstStride = 0;
+    AscendC::DataCopy(dst_l1, src_gt, copy_params);
 }
 
 template <typename T>

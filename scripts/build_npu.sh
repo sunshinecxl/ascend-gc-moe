@@ -3,32 +3,75 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# 避免与外部环境已有 ASCEND_HOME_PATH（如 cann-8.5.2）发生多 CANN 路径冲突：
-# 若 ASCEND_HOME_PATH 已指向有效目录则仅尝试加载其自身的环境变量脚本
-if [[ -n "${ASCEND_HOME_PATH:-}" && -d "${ASCEND_HOME_PATH}" ]]; then
+# CANN 环境变量加载优先级：
+#   1) 显式指定的 GC_MOE_CANN_PATH
+#   2) 当前激活 Conda 环境内安装的 CANN（例如 ${CONDA_PREFIX}/Ascend/cann-9.2.0）
+#   3) 环境中已有的 ASCEND_HOME_PATH
+#   4) 系统默认安装路径（/usr/local/Ascend/cann-*、~/Ascend/...）
+chosen_env_file=""
+clear_stale_cann_env=0
+
+if [[ -n "${GC_MOE_CANN_PATH:-}" && -d "${GC_MOE_CANN_PATH}" ]]; then
+  for env_file in \
+    "${GC_MOE_CANN_PATH}/set_env.sh" \
+    "${GC_MOE_CANN_PATH}/bin/setenv.bash"; do
+    if [[ -f "${env_file}" ]]; then
+      chosen_env_file="${env_file}"
+      clear_stale_cann_env=1
+      break
+    fi
+  done
+elif [[ -n "${CONDA_PREFIX:-}" && -d "${CONDA_PREFIX}/Ascend" ]]; then
+  for env_file in \
+    "${CONDA_PREFIX}/Ascend"/cann-*/set_env.sh \
+    "${CONDA_PREFIX}/Ascend/cann/set_env.sh" \
+    "${CONDA_PREFIX}/Ascend/ascend-toolkit/set_env.sh" \
+    "${CONDA_PREFIX}/Ascend/set_env.sh"; do
+    if [[ -f "${env_file}" ]]; then
+      chosen_env_file="${env_file}"
+      clear_stale_cann_env=1
+      break
+    fi
+  done
+fi
+
+if [[ -z "${chosen_env_file}" && -n "${ASCEND_HOME_PATH:-}" && -d "${ASCEND_HOME_PATH}" ]]; then
   for env_file in \
     "${ASCEND_HOME_PATH}/set_env.sh" \
     "${ASCEND_HOME_PATH}/bin/setenv.bash"; do
     if [[ -f "${env_file}" ]]; then
-      # shellcheck disable=SC1090
-      source "${env_file}"
+      chosen_env_file="${env_file}"
       break
     fi
   done
-else
+fi
+
+if [[ -z "${chosen_env_file}" ]]; then
   for env_file in \
-    "/usr/local/Ascend/cann-8.5.2/set_env.sh" \
+    /usr/local/Ascend/cann-*/set_env.sh \
     "/usr/local/Ascend/cann/set_env.sh" \
     "/usr/local/Ascend/ascend-toolkit/set_env.sh" \
     "${HOME}/Ascend/cann/set_env.sh" \
     "${HOME}/Ascend/ascend-toolkit/set_env.sh"; do
     if [[ -f "${env_file}" ]]; then
-      # shellcheck disable=SC1090
-      source "${env_file}"
+      chosen_env_file="${env_file}"
       break
     fi
   done
 fi
+
+if [[ -n "${chosen_env_file}" ]]; then
+  if [[ "${clear_stale_cann_env}" -eq 1 ]]; then
+    # 切换至 Conda 环境（如 cann9 / CANN 9.2.0）前清理旧版系统 CANN 变量，防止混编版本分裂
+    unset ASCEND_HOME_PATH ASCEND_TOOLKIT_HOME ASCEND_CANN_PACKAGE_PATH ASCEND_OPP_PATH ASCEND_AICPU_PATH
+  fi
+  # shellcheck disable=SC1090
+  source "${chosen_env_file}"
+  if [[ -z "${ASCEND_HOME_PATH:-}" ]]; then
+    export ASCEND_HOME_PATH="${ASCEND_TOOLKIT_HOME:-$(dirname "${chosen_env_file}")}"
+  fi
+fi
+echo "=== [Env] Active CANN root: ${ASCEND_HOME_PATH:-unknown} ==="
 
 # 不在脚本顶层全局打开 ASCEND_SLOG_PRINT_TO_STDOUT，避免污染 cmake configure 阶段的 Python acl 探测输出
 
@@ -109,6 +152,15 @@ need_rebuild_kernels() {
   fi
   if [[ ! -f "${BUILD_DIR}/lib/libgc_moe_kernels.so" && ! -f "${BUILD_DIR}/lib/libgc_moe_kernels.a" && ! -f "${BUILD_DIR}/libgc_moe_kernels.a" ]]; then
     return 0
+  fi
+  # 若缓存的 CANN 安装路径与当前激活环境（如从 cann-8.5.2 切换为 cann9/cann-9.2.0）不一致，强制重新全量编译
+  if [[ -f "${BUILD_DIR}/CMakeCache.txt" && -n "${ASCEND_HOME_PATH:-}" ]]; then
+    local cached_cann=""
+    cached_cann="$(grep -m1 '^ASCEND_HOME_PATH:PATH=' "${BUILD_DIR}/CMakeCache.txt" | cut -d= -f2- || true)"
+    if [[ -n "${cached_cann}" && "${cached_cann}" != "${ASCEND_HOME_PATH}" ]]; then
+      echo "=== [Env] CANN path changed (${cached_cann} -> ${ASCEND_HOME_PATH}); rebuilding kernels ==="
+      return 0
+    fi
   fi
   local f
   for f in "${ROOT}/CMakeLists.txt" "${ROOT}/csrc/include/"* "${ROOT}/csrc/kernels/"* "${ROOT}/tests/probe_green_context.cpp"; do

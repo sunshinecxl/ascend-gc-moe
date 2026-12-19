@@ -4,6 +4,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 for env_file in \
+  "${CONDA_PREFIX:-}/Ascend"/cann-*/set_env.sh \
+  "${CONDA_PREFIX:-}/Ascend/cann/set_env.sh" \
   "${ASCEND_HOME_PATH:-}/set_env.sh" \
   "${ASCEND_HOME_PATH:-}/../set_env.sh" \
   "/usr/local/Ascend/ascend-toolkit/set_env.sh" \

@@ -38,6 +38,14 @@ function(ascend_gc_resolve_cann_paths)
             list(APPEND _cand_roots "$ENV{${_env_var}}")
         endif()
     endforeach()
+    if(DEFINED ENV{CONDA_PREFIX} AND EXISTS "$ENV{CONDA_PREFIX}/Ascend")
+        file(GLOB _conda_cann_globs "$ENV{CONDA_PREFIX}/Ascend/cann-*")
+        list(SORT _conda_cann_globs ORDER DESCENDING)
+        list(APPEND _cand_roots ${_conda_cann_globs}
+            "$ENV{CONDA_PREFIX}/Ascend/cann"
+            "$ENV{CONDA_PREFIX}/Ascend/ascend-toolkit/latest"
+        )
+    endif()
     list(APPEND _cand_roots
         "/usr/local/Ascend/ascend-toolkit/latest"
         "/usr/local/Ascend/cann"
@@ -74,6 +82,13 @@ function(ascend_gc_resolve_cann_paths)
             break()
         endif()
     endforeach()
+    if(NOT _cmake_dir)
+        file(GLOB_RECURSE _ac_found "${_resolved_cann}/**/ascendc.cmake")
+        if(_ac_found)
+            list(GET _ac_found 0 _ac_first)
+            get_filename_component(_cmake_dir "${_ac_first}" DIRECTORY)
+        endif()
+    endif()
     set(ASCENDC_CMAKE_DIR "${_cmake_dir}" PARENT_SCOPE)
 
     # 定位 kernel_operator.h (tikcfw)
@@ -252,7 +267,7 @@ if(RUN_MODE STREQUAL "sim")
     )
 
 elseif(RUN_MODE STREQUAL "cpu")
-    message(STATUS ">>> Building ascend_gc_moe in CANN 8.5.2 ASCENDC_CPU_DEBUG mode <<<")
+    message(STATUS ">>> Building ascend_gc_moe in CANN ASCENDC_CPU_DEBUG mode <<<")
     ascend_gc_resolve_cann_paths()
 
     set(_probe_kernel_srcs
@@ -396,7 +411,7 @@ elseif(RUN_MODE STREQUAL "cpu")
     target_link_libraries(test_cpu_twin_debug_cann PRIVATE gc_moe_kernels_cpu pthread)
 
 elseif(RUN_MODE STREQUAL "npu")
-    message(STATUS ">>> Building ascend_gc_moe in CANN 8.5.2 ASCEND_NPU (dav-c220 / 910C) mode <<<")
+    message(STATUS ">>> Building ascend_gc_moe in CANN ASCEND_NPU (dav-c220 / 910C) mode <<<")
     ascend_gc_resolve_cann_paths()
 
     # 单机 910C 16-Die HCCS 场景下 Device 核默认通过 peer_bases 直接执行 MTE/DCCI 访问；

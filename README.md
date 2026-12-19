@@ -117,7 +117,8 @@ ascend-gc-moe/
 │   ├── build_cann_cpu.sh              # 阶段二：CANN 8.5.2 官方 CPU 孪生调试编译与测试
 │   ├── env_npu.sh                     # CANN / cann-shmem 环境净化脚本（剔除旧版 CANN 残留路径）
 │   ├── build_npu.sh                   # 阶段三：910C 上板编译 Stage-0 探针与安装 torch_npu 扩展
-│   └── run_npu_ep.sh                  # 单机 16-Die EP16 一键启动脚本（自动加载 env_npu.sh）
+│   ├── wait_and_grab_npu.py           # NPU 空闲 Die 探测、轮询等待、渐进占卡与双 Die 亲和抢占工具
+│   └── run_npu_ep.sh                  # 单机 16-Die EP16 一键启动脚本（自动增量重编扩展 + 环境净化 + 探针）
 ├── tests/
 │   ├── probe_green_context.cpp        # Stage-0 核资源隔离真实并发重叠率 (>85%) 探针
 │   ├── test_cpu_twin_debug.cpp        # 4 组完整单元/集成测试 (NZ对齐、Mode A/B、Ring回绕、EP16 10连重放)
@@ -163,9 +164,16 @@ bash scripts/build_cann_cpu.sh
    > `probe_green_context_npu` 会实测 `Stream A (0 AIC, 8 AIV)` 与 `Stream B (20 AIC, 40 AIV)` 的硬件周期重叠度 `OverlapRatio`（要求 `> 85%`）。
 2. **执行单机 16-Die (`EP16`) 精度验证与延迟 Sweep 基准**：
    ```bash
-   # 推荐：使用一键净化启动脚本（自动剔除旧版 CANN LD_LIBRARY_PATH 残留，防 libruntime.so 版本冲突）
+   # 推荐：使用一键净化启动脚本（自动剔除旧版 CANN 残留、检测并增量重编扩展、打印 NPU 空闲状态）
    bash scripts/run_npu_ep.sh tests/test_npu_ep16.py
    bash scripts/run_npu_ep.sh benchmarks/bench_vs_mc2.py
+
+   # 空闲 NPU 轮询等待并立即抢占启动（--hold 可对先空闲的 Die 渐进占卡，防等待期间被其他任务抢走）：
+   bash scripts/run_npu_ep.sh --wait-idle tests/test_npu_ep16.py
+   bash scripts/run_npu_ep.sh --wait-idle --hold tests/test_npu_ep16.py
+
+   # 立即使用当前空闲 Die 的最大 2 的幂子集运行（例如仅 4 张 Die 空闲时自动跑 EP4）：
+   bash scripts/run_npu_ep.sh --grab-free tests/test_npu_ep16.py
 
    # 如需切换至 Mode B（单根空间切分保底路径）：
    GC_MOE_ASCEND_MODE=B bash scripts/run_npu_ep.sh tests/test_npu_ep16.py

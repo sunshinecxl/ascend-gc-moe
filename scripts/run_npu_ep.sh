@@ -1,12 +1,66 @@
 #!/usr/bin/env bash
-# 单台昇腾 910C 16-Die（EP16）统一启动脚本：自动净化 CANN/SHMEM 动态库环境并调用 torchrun。
+# 单台昇腾 910C 16-Die（EP16）统一启动脚本：自动净化 CANN/SHMEM 环境、增量重编扩展、探测/抢占空闲 NPU 并调用 torchrun。
 # 用法：
-#   bash scripts/run_npu_ep.sh tests/test_npu_ep16.py
-#   bash scripts/run_npu_ep.sh benchmarks/bench_vs_mc2.py
-#   NPROC=8 bash scripts/run_npu_ep.sh tests/test_npu_ep16.py
+#   bash scripts/run_npu_ep.sh tests/test_npu_ep16.py                    # 默认打印空闲概要并直接运行
+#   bash scripts/run_npu_ep.sh --wait-idle tests/test_npu_ep16.py        # 轮询等待 NPROC 个空闲 Die 就绪后立即抢占启动
+#   bash scripts/run_npu_ep.sh --wait-idle --hold tests/test_npu_ep16.py # 轮询并对先空闲 Die 渐进占卡防被他人抢占
+#   bash scripts/run_npu_ep.sh --grab-free tests/test_npu_ep16.py        # 立即使用当前空闲 Die 的最大 2 的幂子集运行
+#   可选参数：--interval=2 --max-idle-mem=0 --timeout=0 --hold-mb=512
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# 解析前置 NPU 探测与抢占参数（同时兼容对应环境变量）
+PROBE_MODE="report"
+[[ "${GC_MOE_GRAB_FREE:-0}" == "1" ]] && PROBE_MODE="grab-free"
+[[ "${GC_MOE_WAIT_IDLE:-0}" == "1" ]] && PROBE_MODE="wait-idle"
+PROBE_HOLD="${GC_MOE_HOLD_IDLE:-0}"
+[[ "${PROBE_HOLD}" == "1" ]] && PROBE_MODE="wait-idle"
+PROBE_INTERVAL="${GC_MOE_WAIT_INTERVAL:-2}"
+PROBE_MAX_IDLE_MEM="${GC_MOE_IDLE_MAX_MEM_MB:-0}"
+PROBE_TIMEOUT="${GC_MOE_WAIT_TIMEOUT:-0}"
+PROBE_HOLD_MB="${GC_MOE_HOLD_MB:-512}"
+
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+    --wait-idle)
+      PROBE_MODE="wait-idle"
+      shift
+      ;;
+    --hold)
+      PROBE_MODE="wait-idle"
+      PROBE_HOLD=1
+      shift
+      ;;
+    --grab-free)
+      PROBE_MODE="grab-free"
+      shift
+      ;;
+    --interval=*)
+      PROBE_INTERVAL="${1#*=}"
+      shift
+      ;;
+    --max-idle-mem=*)
+      PROBE_MAX_IDLE_MEM="${1#*=}"
+      shift
+      ;;
+    --timeout=*)
+      PROBE_TIMEOUT="${1#*=}"
+      shift
+      ;;
+    --hold-mb=*)
+      PROBE_HOLD_MB="${1#*=}"
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
 
 # 基于启动脚本自身 PID 分配本次任务专属的统一 HCCL 端口区间（60000..64999），
 # 保证 16 个 Rank 继承完全一致的区间，同时规避共享服务器上默认 16666 端口冲突（EI0020）
@@ -51,6 +105,76 @@ if [[ "$#" -eq 0 ]]; then
   set -- "${ROOT}/tests/test_npu_ep16.py"
 fi
 
+# 仅在 build_npu 已编译完成且检测到 Host 侧 C++ 源码更新时，自动增量重编 ascend_gc_moe_ext（约 5 秒，不重编 Ascend C 核）
+_need_ext_rebuild() {
+  [[ "${GC_MOE_SKIP_EXT_REBUILD:-0}" == "1" ]] && return 1
+  if [[ ! -f "${ROOT}/build_npu/lib/libgc_moe_kernels.so" && ! -f "${ROOT}/build_npu/lib/libgc_moe_kernels.a" ]]; then
+    return 1
+  fi
+  local ext_so=""
+  local cand
+  for cand in "${ROOT}"/ascend_gc_moe_ext*.so; do
+    if [[ -f "${cand}" ]]; then
+      if [[ -z "${ext_so}" || "${cand}" -nt "${ext_so}" ]]; then
+        ext_so="${cand}"
+      fi
+    fi
+  done
+  if [[ -z "${ext_so}" ]]; then
+    return 0
+  fi
+  local f
+  for f in "${ROOT}/setup.py" "${ROOT}/csrc/runtime/"* "${ROOT}/csrc/kernels/weight_prepack."*; do
+    if [[ -f "${f}" && "${f}" -nt "${ext_so}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+if _need_ext_rebuild; then
+  echo "=== [Rebuild] Detected updated Host C++ runtime source; rebuilding ascend_gc_moe_ext ==="
+  (
+    cd "${ROOT}"
+    export MAX_JOBS="${GC_MOE_BUILD_JOBS:-8}"
+    ASCEND_NPU=1 "${PY_BIN}" -m pip install --no-build-isolation --no-deps -e .
+  )
+fi
+
+# 执行 NPU 空闲探测 / 等待抢占逻辑
+_probe_script="${ROOT}/scripts/wait_and_grab_npu.py"
+if [[ -f "${_probe_script}" ]]; then
+  _probe_env="$(mktemp "${TMPDIR:-/tmp}/gc_moe_npu_probe.XXXXXX")"
+  trap 'rm -f "${_probe_env}"' EXIT
+  _probe_args=(
+    "--mode" "${PROBE_MODE}"
+    "--nproc" "${NPROC}"
+    "--interval" "${PROBE_INTERVAL}"
+    "--max-idle-mem-mb" "${PROBE_MAX_IDLE_MEM}"
+    "--timeout" "${PROBE_TIMEOUT}"
+    "--hold-mb" "${PROBE_HOLD_MB}"
+    "--python" "${PY_BIN}"
+    "--out-env" "${_probe_env}"
+  )
+  if [[ "${PROBE_HOLD}" == "1" ]]; then
+    _probe_args+=("--hold")
+  fi
+  "${PY_BIN}" "${_probe_script}" "${_probe_args[@]}"
+
+  if [[ -s "${_probe_env}" ]]; then
+    _sel_devs="$(grep -m1 '^SELECTED_DEVICES=' "${_probe_env}" | cut -d= -f2- || true)"
+    _sel_nproc="$(grep -m1 '^SELECTED_NPROC=' "${_probe_env}" | cut -d= -f2- || true)"
+    if [[ -n "${_sel_devs}" ]]; then
+      export ASCEND_RT_VISIBLE_DEVICES="${_sel_devs}"
+    fi
+    if [[ -n "${_sel_nproc}" ]]; then
+      NPROC="${_sel_nproc}"
+    fi
+  fi
+  rm -f "${_probe_env}"
+  trap - EXIT
+fi
+
 # 若调用参数未显式指定 master_port / rdzv_endpoint，则自动探测空闲本机 TCP 端口（优先 MASTER_PORT 或 29500）
 _has_port_arg=0
 for _arg in "$@"; do
@@ -88,6 +212,7 @@ echo "=== [Env] SHMEM_HOME=${SHMEM_HOME:-unknown} ==="
 echo "=== [Env] LD_LIBRARY_PATH[0]=${FIRST_LD:-empty} ==="
 echo "=== [Env] HCCL_NPU_SOCKET_PORT_RANGE=${HCCL_NPU_SOCKET_PORT_RANGE:-unset} ==="
 echo "=== [Env] HCCL_HOST_SOCKET_PORT_RANGE=${HCCL_HOST_SOCKET_PORT_RANGE:-unset} ==="
+echo "=== [Env] ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-all} (NPROC=${NPROC}) ==="
 echo "=== [Launch] ${TORCHRUN_CMD[*]} --nproc_per_node=${NPROC} ${EXTRA_TORCHRUN_ARGS[*]:-} $* ==="
 
 exec "${TORCHRUN_CMD[@]}" --nproc_per_node="${NPROC}" ${EXTRA_TORCHRUN_ARGS[@]+"${EXTRA_TORCHRUN_ARGS[@]}"} "$@"

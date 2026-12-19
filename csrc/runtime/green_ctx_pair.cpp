@@ -98,9 +98,18 @@ void AscendGreenContextPair::Init(int32_t dev_id, uint32_t requested_comm_groups
             throw std::runtime_error("aclrtSetStreamResLimit alignment check failed");
         }
 
-        CheckAcl(aclrtCreateEventWithFlag(&ev_fork, ACL_EVENT_SYNC), "Create ev_fork failed");
-        CheckAcl(aclrtCreateEventWithFlag(&ev_disp_done, ACL_EVENT_SYNC), "Create ev_disp_done failed");
-        CheckAcl(aclrtCreateEventWithFlag(&ev_comp_done, ACL_EVENT_SYNC), "Create ev_comp_done failed");
+        // aclgraph（aclmdlRICaptureBegin）多流捕获要求使用扩展事件接口 aclrtCreateEventExWithFlag，
+        // 若当前环境不支持则回退至旧版 aclrtCreateEventWithFlag。
+        auto create_sync_event = [](aclrtEvent* ev, const char* err_msg) {
+            aclError err = aclrtCreateEventExWithFlag(ev, ACL_EVENT_SYNC);
+            if (err != ACL_SUCCESS) {
+                err = aclrtCreateEventWithFlag(ev, ACL_EVENT_SYNC);
+            }
+            CheckAcl(err, err_msg);
+        };
+        create_sync_event(&ev_fork, "Create ev_fork failed");
+        create_sync_event(&ev_disp_done, "Create ev_disp_done failed");
+        create_sync_event(&ev_comp_done, "Create ev_comp_done failed");
 
         // 预分配 Eager 态 Tiling 环形缓冲区（Host 锁页 + Device 固定槽位），杜绝异步拷贝读取栈变量
         CheckAcl(aclrtMalloc(&eager_tiling_dev_ring_, kEagerTilingSlots * kTilingSlotStride, ACL_MEM_MALLOC_HUGE_FIRST),
@@ -283,25 +292,72 @@ void AscendGreenContextPair::Execute(const LaunchRoleArgs& args, aclrtStream cal
         bool strict_graph = (strict_env != nullptr && std::strcmp(strict_env, "1") == 0);
 
         aclmdlRI graph = nullptr;
+        std::string cap_exc_msg;
         aclError cap_err = aclmdlRICaptureBegin(exec_stream, ACL_MODEL_RI_CAPTURE_MODE_RELAXED);
         if (cap_err == ACL_SUCCESS) {
-            LaunchEager(args, static_cast<GM_ADDR>(dev_tiling), mode, exec_stream);
-            cap_err = aclmdlRICaptureEnd(exec_stream, &graph);
+            try {
+                LaunchEager(args, static_cast<GM_ADDR>(dev_tiling), mode, exec_stream);
+                cap_err = aclmdlRICaptureEnd(exec_stream, &graph);
+            } catch (const std::exception& e) {
+                cap_exc_msg = e.what();
+                // 异常退出前必须强制结束流捕获，防止 exec_stream 滞留在 CAPTURED 状态引发 EE1016
+                aclmdlRI aborted_graph = nullptr;
+                aclmdlRICaptureEnd(exec_stream, &aborted_graph);
+                if (aborted_graph != nullptr) {
+                    aclmdlRIDestroy(aborted_graph);
+                }
+                if (graph != nullptr) {
+                    aclmdlRIDestroy(graph);
+                    graph = nullptr;
+                }
+                cap_err = ACL_ERROR_INVALID_PARAM;
+            }
         }
 
         if (cap_err != ACL_SUCCESS || graph == nullptr) {
             aclrtFree(dev_tiling);
             if (strict_graph) {
+                if (!cap_exc_msg.empty()) {
+                    throw std::runtime_error(std::string("aclgraph capture failed: ") + cap_exc_msg);
+                }
                 CheckAcl(cap_err != ACL_SUCCESS ? cap_err : ACL_ERROR_INVALID_PARAM, "aclgraph capture failed");
             }
             graph_capture_disabled_ = true;
-            std::fprintf(stderr,
-                         "[Ascend-GC-MoE] aclgraph capture unavailable (aclError=%d), falling back to eager mode.\n",
-                         static_cast<int>(cap_err));
+            if (args.tiling.my_pe == 0) {
+                std::fprintf(
+                    stderr,
+                    "[Ascend-GC-MoE] aclgraph capture unavailable (aclError=%d%s%s), falling back to eager Mode %c.\n",
+                    static_cast<int>(cap_err),
+                    cap_exc_msg.empty() ? "" : ", reason=",
+                    cap_exc_msg.c_str(),
+                    mode == ExecPartitionMode::ModeA_DualStream ? 'A' : 'B');
+            }
             StageEagerTilingAndLaunch(args, mode, exec_stream);
             return;
         }
-        it = graph_cache_.emplace(key, GraphCacheEntry{graph, dev_tiling}).first;
+
+        // 首次异步回放校验：确认捕获图不仅能生成，也能在当前 CANN/驱动上正常下发
+        aclError first_exec_err = aclmdlRIExecuteAsync(graph, exec_stream);
+        if (first_exec_err != ACL_SUCCESS) {
+            aclmdlRIDestroy(graph);
+            aclrtFree(dev_tiling);
+            if (strict_graph) {
+                CheckAcl(first_exec_err, "aclmdlRIExecuteAsync failed");
+            }
+            graph_capture_disabled_ = true;
+            if (args.tiling.my_pe == 0) {
+                std::fprintf(
+                    stderr,
+                    "[Ascend-GC-MoE] aclgraph first replay failed (aclError=%d), falling back to eager Mode %c.\n",
+                    static_cast<int>(first_exec_err),
+                    mode == ExecPartitionMode::ModeA_DualStream ? 'A' : 'B');
+            }
+            StageEagerTilingAndLaunch(args, mode, exec_stream);
+            return;
+        }
+
+        graph_cache_.emplace(key, GraphCacheEntry{graph, dev_tiling});
+        return;
     }
     CheckAcl(aclmdlRIExecuteAsync(it->second.graph, exec_stream), "aclmdlRIExecuteAsync failed");
 }

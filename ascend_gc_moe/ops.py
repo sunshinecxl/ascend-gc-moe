@@ -11,6 +11,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from ._cann_preload import preload_matched_cann_runtime
 from .layout import AscendGCBufferLayout
 
 _EXT_MOD = None
@@ -31,7 +32,21 @@ def _load_ext():
     """延迟加载已编译的 ascend_gc_moe_ext C++/Pybind11 NPU 扩展库并挂载退出清理钩子。"""
     global _EXT_MOD, _ATEXIT_REGISTERED
     if _EXT_MOD is None:
-        import ascend_gc_moe_ext  # compiled C++ / Pybind11 NPU extension
+        preload_matched_cann_runtime()
+        try:
+            import ascend_gc_moe_ext  # compiled C++ / Pybind11 NPU extension
+        except ImportError as exc:
+            if "undefined symbol" in str(exc):
+                raise ImportError(
+                    f"{exc}\n"
+                    "[Ascend-GC-MoE] 检测到 CANN 动态库版本冲突（例如进程先通过 LD_LIBRARY_PATH 加载了旧版 "
+                    "CANN 的 libruntime.so，而 libgc_moe_kernels.so 基于新版 CANN 编译）。\n"
+                    "请任选以下方式修复：\n"
+                    "  1) 推荐直接运行：bash scripts/run_npu_ep.sh <script.py>\n"
+                    "  2) 或先执行：source scripts/env_npu.sh 后再运行 torchrun\n"
+                    "  3) 确保脚本中 `import ascend_gc_moe` 位于 `import torch_npu` 之前"
+                ) from exc
+            raise
         _EXT_MOD = ascend_gc_moe_ext
     if not _ATEXIT_REGISTERED:
         atexit.register(_atexit_cleanup)
@@ -256,36 +271,42 @@ def reference_w8a8_moe_forward(
     shared_w1_scale: Optional[torch.Tensor] = None,
     shared_w2_scale: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """纯 PyTorch FP32 数值精度参考前向（用于和 NPU 输出做余弦相似度与 RelL2 比对）。"""
+    """纯 PyTorch FP32 数值精度参考前向（按活跃专家分批计算，峰值显存低且与逐 Token 循环等价）。"""
     P, T, H = x_int8_all.shape
-    k = topk_idx_all.shape[-1]
     I = w1_all_int8.shape[1] // 2
-    out = torch.zeros((P, T, H), dtype=torch.float32, device=x_int8_all.device)
+    N = P * T
+    device = x_int8_all.device
 
-    x_fp32 = x_int8_all.float() * x_scale_all.unsqueeze(-1)
-    w1_fp32 = w1_all_int8.float() * w1_scale_all.unsqueeze(-1)
-    w2_fp32 = w2_all_int8.float() * w2_scale_all.unsqueeze(-1)
+    x_fp32 = (x_int8_all.float() * x_scale_all.unsqueeze(-1)).reshape(N, H)
+    flat_idx = topk_idx_all.reshape(N, -1)
+    flat_w = topk_weights_all.reshape(N, -1).float()
+    out = torch.zeros((N, H), dtype=torch.float32, device=device)
 
-    for r in range(P):
-        for t in range(T):
-            acc = torch.zeros((H,), dtype=torch.float32, device=x_int8_all.device)
-            xt = x_fp32[r, t]
-            for j in range(k):
-                exp_id = int(topk_idx_all[r, t, j].item())
-                if exp_id < 0:
-                    continue
-                rw = float(topk_weights_all[r, t, j].item())
-                w1_e = w1_fp32[exp_id]
-                gate = torch.matmul(w1_e[:I], xt)
-                up = torch.matmul(w1_e[I:], xt)
-                mid = F.silu(gate) * up * rw
-                acc += torch.matmul(w2_fp32[exp_id], mid)
-            if shared_w1_int8 is not None:
-                sw1 = shared_w1_int8[0].float() * shared_w1_scale[0].unsqueeze(-1)
-                sw2 = shared_w2_int8[0].float() * shared_w2_scale[0].unsqueeze(-1)
-                gate = torch.matmul(sw1[:I], xt)
-                up = torch.matmul(sw1[I:], xt)
-                mid = F.silu(gate) * up
-                acc += torch.matmul(sw2, mid)
-            out[r, t] = acc
-    return out.to(torch.bfloat16)
+    valid_mask = flat_idx >= 0
+    if valid_mask.any():
+        active_experts = torch.unique(flat_idx[valid_mask])
+        for exp_tensor in active_experts:
+            exp_id = int(exp_tensor.item())
+            tok_pos, slot_pos = torch.nonzero(flat_idx == exp_id, as_tuple=True)
+            if tok_pos.numel() == 0:
+                continue
+            xe = x_fp32.index_select(0, tok_pos)
+            rw = flat_w[tok_pos, slot_pos].unsqueeze(-1)
+            # 仅按活跃专家即时反量化单份权重（避免一次性展开全部 [E, 2*I, H] FP32 占用约 19GB 内存）
+            w1_e = w1_all_int8[exp_id].float() * w1_scale_all[exp_id].unsqueeze(-1)
+            w2_e = w2_all_int8[exp_id].float() * w2_scale_all[exp_id].unsqueeze(-1)
+            gate = torch.matmul(xe, w1_e[:I].t())
+            up = torch.matmul(xe, w1_e[I:].t())
+            mid = F.silu(gate) * up * rw
+            contrib = torch.matmul(mid, w2_e.t())
+            out.index_add_(0, tok_pos, contrib)
+
+    if shared_w1_int8 is not None and shared_w2_int8 is not None:
+        sw1 = shared_w1_int8[0].float() * shared_w1_scale[0].unsqueeze(-1)
+        sw2 = shared_w2_int8[0].float() * shared_w2_scale[0].unsqueeze(-1)
+        gate = torch.matmul(x_fp32, sw1[:I].t())
+        up = torch.matmul(x_fp32, sw1[I:].t())
+        mid = F.silu(gate) * up
+        out.add_(torch.matmul(mid, sw2.t()))
+
+    return out.reshape(P, T, H).to(torch.bfloat16)

@@ -3,100 +3,12 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# CANN 环境变量加载优先级：
-#   1) 显式指定的 GC_MOE_CANN_PATH
-#   2) 当前激活 Conda 环境内安装的 CANN（例如 ${CONDA_PREFIX}/Ascend/cann-9.2.0）
-#   3) 环境中已有的 ASCEND_HOME_PATH
-#   4) 系统默认安装路径（/usr/local/Ascend/cann-*、~/Ascend/...）
-chosen_env_file=""
-clear_stale_cann_env=0
-
-if [[ -n "${GC_MOE_CANN_PATH:-}" && -d "${GC_MOE_CANN_PATH}" ]]; then
-  for env_file in \
-    "${GC_MOE_CANN_PATH}/set_env.sh" \
-    "${GC_MOE_CANN_PATH}/bin/setenv.bash"; do
-    if [[ -f "${env_file}" ]]; then
-      chosen_env_file="${env_file}"
-      clear_stale_cann_env=1
-      break
-    fi
-  done
-elif [[ -n "${CONDA_PREFIX:-}" && -d "${CONDA_PREFIX}/Ascend" ]]; then
-  for env_file in \
-    "${CONDA_PREFIX}/Ascend"/cann-*/set_env.sh \
-    "${CONDA_PREFIX}/Ascend/cann/set_env.sh" \
-    "${CONDA_PREFIX}/Ascend/ascend-toolkit/set_env.sh" \
-    "${CONDA_PREFIX}/Ascend/set_env.sh"; do
-    if [[ -f "${env_file}" ]]; then
-      chosen_env_file="${env_file}"
-      clear_stale_cann_env=1
-      break
-    fi
-  done
-fi
-
-if [[ -z "${chosen_env_file}" && -n "${ASCEND_HOME_PATH:-}" && -d "${ASCEND_HOME_PATH}" ]]; then
-  for env_file in \
-    "${ASCEND_HOME_PATH}/set_env.sh" \
-    "${ASCEND_HOME_PATH}/bin/setenv.bash"; do
-    if [[ -f "${env_file}" ]]; then
-      chosen_env_file="${env_file}"
-      break
-    fi
-  done
-fi
-
-if [[ -z "${chosen_env_file}" ]]; then
-  for env_file in \
-    /usr/local/Ascend/cann-*/set_env.sh \
-    "/usr/local/Ascend/cann/set_env.sh" \
-    "/usr/local/Ascend/ascend-toolkit/set_env.sh" \
-    "${HOME}/Ascend/cann/set_env.sh" \
-    "${HOME}/Ascend/ascend-toolkit/set_env.sh"; do
-    if [[ -f "${env_file}" ]]; then
-      chosen_env_file="${env_file}"
-      break
-    fi
-  done
-fi
-
-if [[ -n "${chosen_env_file}" ]]; then
-  if [[ "${clear_stale_cann_env}" -eq 1 ]]; then
-    # 切换至 Conda 环境（如 cann9 / CANN 9.2.0）前清理旧版系统 CANN 变量，防止混编版本分裂
-    unset ASCEND_HOME_PATH ASCEND_TOOLKIT_HOME ASCEND_CANN_PACKAGE_PATH ASCEND_OPP_PATH ASCEND_AICPU_PATH
-  fi
-  # shellcheck disable=SC1090
-  source "${chosen_env_file}"
-  if [[ -z "${ASCEND_HOME_PATH:-}" ]]; then
-    export ASCEND_HOME_PATH="${ASCEND_TOOLKIT_HOME:-$(dirname "${chosen_env_file}")}"
-  fi
-fi
+# 统一通过 env_npu.sh 选择并净化 CANN / cann-shmem 环境变量（自动剔除旧版 CANN 残留路径）
+# shellcheck source=scripts/env_npu.sh
+source "${ROOT}/scripts/env_npu.sh"
 echo "=== [Env] Active CANN root: ${ASCEND_HOME_PATH:-unknown} ==="
 
 # 不在脚本顶层全局打开 ASCEND_SLOG_PRINT_TO_STDOUT，避免污染 cmake configure 阶段的 Python acl 探测输出
-
-# 自动探测并加载 cann-shmem 的 set_env.sh（官方默认导出 SHMEM_HOME_PATH）
-for shmem_env in \
-  "${SHMEM_HOME:-}/set_env.sh" \
-  "${SHMEM_HOME_PATH:-}/set_env.sh" \
-  "/usr/local/Ascend/shmem/latest/set_env.sh" \
-  "/usr/local/Ascend/shmem/set_env.sh" \
-  "${HOME}/Ascend/shmem/latest/set_env.sh" \
-  "${HOME}/Ascend/shmem/set_env.sh" \
-  "${HOME}/shmem/install/set_env.sh" \
-  "${HOME}/cann-shmem/install/set_env.sh" \
-  "${ROOT}/../shmem/install/set_env.sh" \
-  "${ROOT}/../cann-shmem/install/set_env.sh"; do
-  if [[ -n "${shmem_env}" && -f "${shmem_env}" ]]; then
-    # shellcheck disable=SC1090
-    source "${shmem_env}"
-    break
-  fi
-done
-
-if [[ -z "${SHMEM_HOME:-}" && -n "${SHMEM_HOME_PATH:-}" ]]; then
-  export SHMEM_HOME="${SHMEM_HOME_PATH}"
-fi
 
 # 限制并发构建度（默认 8），防止鲲鹏高核数服务器下 ExternalProject / recompile_binary 落盘竞态
 BUILD_JOBS="${GC_MOE_BUILD_JOBS:-8}"
@@ -377,6 +289,10 @@ export PATH="${PYTHON_BIN_DIR}:${PATH}"
 if [[ -n "${PYTHON_PREFIX_DIR}" && -d "${PYTHON_PREFIX_DIR}/lib" ]]; then
   export LD_LIBRARY_PATH="${PYTHON_PREFIX_DIR}/lib:${LD_LIBRARY_PATH:-}"
 fi
+# 保证 build_npu/lib 与目标 CANN 的 lib64 始终位于 Conda lib 之前，避免加载旧版 libruntime.so
+if [[ -n "${ASCEND_HOME_PATH:-}" && -d "${ASCEND_HOME_PATH}/lib64" ]]; then
+  export LD_LIBRARY_PATH="${BUILD_DIR}/lib:${ASCEND_HOME_PATH}/lib64:${LD_LIBRARY_PATH:-}"
+fi
 echo "=== [Step 2] Using Python: ${PYTHON_BIN} ==="
 ASCEND_SLOG_PRINT_TO_STDOUT=0 "${PYTHON_BIN}" -c "import torch, torch_npu; print('torch=' + torch.__version__, 'torch_npu=' + torch_npu.__version__)"
 
@@ -384,5 +300,9 @@ echo "=== [Step 2] Building ascend_gc_moe_ext torch_npu extension ==="
 cd "${ROOT}"
 export MAX_JOBS="${BUILD_JOBS}"
 ASCEND_NPU=1 "${PYTHON_BIN}" -m pip install --no-build-isolation --no-deps -e .
-ASCEND_SLOG_PRINT_TO_STDOUT=0 "${PYTHON_BIN}" -c "import ascend_gc_moe, ascend_gc_moe_ext; print('[Step 2 PASS] ascend_gc_moe_ext loaded:', ascend_gc_moe_ext.__file__)"
-echo "=== [Ready] 下一步请使用以下命令运行 EP16 验证与基准（torchrun: ${PYTHON_BIN_DIR}/torchrun） ==="
+ASCEND_SLOG_PRINT_TO_STDOUT=0 "${PYTHON_BIN}" -c "import torch, torch_npu, ascend_gc_moe, ascend_gc_moe_ext; print('[Step 2 PASS] ascend_gc_moe_ext loaded with torch_npu:', ascend_gc_moe_ext.__file__)"
+echo "=== [Ready] 下一步请使用以下命令运行 EP16 验证与基准 ==="
+echo "  bash scripts/run_npu_ep.sh tests/test_npu_ep16.py"
+echo "  bash scripts/run_npu_ep.sh benchmarks/bench_vs_mc2.py"
+echo "  # 或手动加载净化环境后再运行 torchrun："
+echo "  # source scripts/env_npu.sh && ${PYTHON_BIN_DIR}/torchrun --nproc_per_node=16 tests/test_npu_ep16.py"

@@ -15,6 +15,7 @@ __pycache__/
 *.so
 *.o
 *.a
+ascend_gc_moe/_build_config.py
 
 # 系统与编辑器临时文件
 .DS_Store

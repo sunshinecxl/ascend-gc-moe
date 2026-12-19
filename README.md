@@ -89,7 +89,8 @@ ascend-gc-moe/
 ├── setup.py                           # torch_npu C++/Pybind11 扩展构建脚本
 ├── README.md
 ├── ascend_gc_moe/                     # Python 封装包
-│   ├── __init__.py                    # 导出公开 API
+│   ├── __init__.py                    # 导出公开 API 并自动触发 CANN 动态库版本预加载
+│   ├── _cann_preload.py               # 纯 Python ELF64 DT_NEEDED 解析与同版本 CANN 运行时预加载
 │   ├── layout.py                      # AscendGCBufferLayout 显存布局与启发式 BlockM / Ring 容量计算
 │   └── ops.py                         # 对称内存申请、权重 NZ 预打包、w8a8_gc_moe 算子及 FP32 参考实现
 ├── csrc/
@@ -114,7 +115,9 @@ ascend-gc-moe/
 ├── scripts/
 │   ├── build_and_test_sim.sh          # 阶段一：本地 C++20 多线程仿真编译与测试
 │   ├── build_cann_cpu.sh              # 阶段二：CANN 8.5.2 官方 CPU 孪生调试编译与测试
-│   └── build_npu.sh                   # 阶段三：910C 上板编译 Stage-0 探针与安装 torch_npu 扩展
+│   ├── env_npu.sh                     # CANN / cann-shmem 环境净化脚本（剔除旧版 CANN 残留路径）
+│   ├── build_npu.sh                   # 阶段三：910C 上板编译 Stage-0 探针与安装 torch_npu 扩展
+│   └── run_npu_ep.sh                  # 单机 16-Die EP16 一键启动脚本（自动加载 env_npu.sh）
 ├── tests/
 │   ├── probe_green_context.cpp        # Stage-0 核资源隔离真实并发重叠率 (>85%) 探针
 │   ├── test_cpu_twin_debug.cpp        # 4 组完整单元/集成测试 (NZ对齐、Mode A/B、Ring回绕、EP16 10连重放)
@@ -160,11 +163,16 @@ bash scripts/build_cann_cpu.sh
    > `probe_green_context_npu` 会实测 `Stream A (0 AIC, 8 AIV)` 与 `Stream B (20 AIC, 40 AIV)` 的硬件周期重叠度 `OverlapRatio`（要求 `> 85%`）。
 2. **执行单机 16-Die (`EP16`) 精度验证与延迟 Sweep 基准**：
    ```bash
-   torchrun --nproc_per_node=16 tests/test_npu_ep16.py
-   torchrun --nproc_per_node=16 benchmarks/bench_vs_mc2.py
+   # 推荐：使用一键净化启动脚本（自动剔除旧版 CANN LD_LIBRARY_PATH 残留，防 libruntime.so 版本冲突）
+   bash scripts/run_npu_ep.sh tests/test_npu_ep16.py
+   bash scripts/run_npu_ep.sh benchmarks/bench_vs_mc2.py
 
    # 如需切换至 Mode B（单根空间切分保底路径）：
-   GC_MOE_ASCEND_MODE=B torchrun --nproc_per_node=16 tests/test_npu_ep16.py
+   GC_MOE_ASCEND_MODE=B bash scripts/run_npu_ep.sh tests/test_npu_ep16.py
+
+   # 或先在当前 shell 手动加载净化环境后再运行 torchrun：
+   source scripts/env_npu.sh
+   torchrun --nproc_per_node=16 tests/test_npu_ep16.py
    ```
 
 ---

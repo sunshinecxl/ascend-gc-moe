@@ -282,6 +282,16 @@ def build_extensions():
     if prepend_inc_dirs:
         extra_inc_dirs = [*prepend_inc_dirs, *extra_inc_dirs]
 
+    # 固化编译期 CANN / SHMEM / 核库路径，供 ascend_gc_moe._cann_preload 在运行时优先预加载同版本动态库
+    build_cfg_path = ROOT / "ascend_gc_moe" / "_build_config.py"
+    build_cfg_path.write_text(
+        "# 由 setup.py 在 ASCEND_NPU=1 编译期间自动生成，切勿手动提交。\n"
+        f"BUILD_ASCEND_HOME = {str(ascend_home)!r}\n"
+        f"BUILD_SHMEM_LIB_DIR = {str(shmem_lib_dir)!r}\n"
+        f"BUILD_KERNEL_LIB_DIRS = {[str(d) for d in kernel_lib_dirs]!r}\n",
+        encoding="utf-8",
+    )
+
     return [
         CppExtension(
             name="ascend_gc_moe_ext",

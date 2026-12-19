@@ -1,5 +1,10 @@
 """Ascend-GC-MoE Python 接口导出包：提供对称显存管理、权重 NZ 预打包及 W8A8 Green Context 算子。"""
 
+# 在导入任何可能间接触发 torch_npu/ld.so 的模块前，先预加载与编译期匹配的 CANN 动态库
+from ._cann_preload import preload_matched_cann_runtime
+
+preload_matched_cann_runtime()
+
 from .layout import AscendGCBufferLayout, compute_ring_capacity
 from .ops import (
     AscendGCSymmBuffer,

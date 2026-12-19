@@ -6,9 +6,10 @@ import statistics
 import sys
 import torch
 import torch.distributed as dist
-import torch_npu  # noqa: F401
 
+# 必须先于 torch_npu 导入 ascend_gc_moe：在污染的 LD_LIBRARY_PATH 下优先以 RTLD_GLOBAL 预加载匹配的 CANN 动态库
 import ascend_gc_moe
+import torch_npu  # noqa: F401
 
 
 def _handle_sigterm(signum, _frame):
@@ -18,11 +19,11 @@ def _handle_sigterm(signum, _frame):
 
 def benchmark_gc_moe(T_list=(1, 2, 4, 8, 16, 32, 64, 128, 256)):
     signal.signal(signal.SIGTERM, _handle_sigterm)
+    local_rank = int(os.environ.get("LOCAL_RANK", os.environ.get("RANK", "0")))
+    torch.npu.set_device(local_rank)
     dist.init_process_group(backend="hccl")
     rank = dist.get_rank()
     world_size = dist.get_world_size()
-    local_rank = int(os.environ.get("LOCAL_RANK", str(rank)))
-    torch.npu.set_device(local_rank)
     device = torch.device(f"npu:{local_rank}")
 
     E = 256

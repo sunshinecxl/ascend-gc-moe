@@ -170,6 +170,9 @@ bash scripts/build_cann_cpu.sh
    # 如需切换至 Mode B（单根空间切分保底路径）：
    GC_MOE_ASCEND_MODE=B bash scripts/run_npu_ep.sh tests/test_npu_ep16.py
 
+   # 如需在共享服务器上仅使用部分空闲 Die 验证（例如 0,2,4,6 号 Die）：
+   ASCEND_RT_VISIBLE_DEVICES=0,2,4,6 NPROC=4 bash scripts/run_npu_ep.sh tests/test_npu_ep16.py
+
    # 或先在当前 shell 手动加载净化环境后再运行 torchrun：
    source scripts/env_npu.sh
    torchrun --nproc_per_node=16 tests/test_npu_ep16.py
@@ -186,6 +189,8 @@ bash scripts/build_cann_cpu.sh
 | `SOC_VERSION` | 自动通过 `acl.get_soc_name()` 探测 | 目标芯片型号，如 `Ascend910_93`（910C）或 `Ascend910B1` |
 | `GC_MOE_ASCEND_MODE` | `A` | `A` = 双流 `aclrtSetStreamResLimit` + `aclgraph`；`B` = 单根空间切分模式 |
 | `GC_MOE_ASCEND_COMM_GROUPS` | `4` | 通信分区占用的核组数（对应 `2 * 4 = 8 AIV`，计算分区保留 `20 AIC + 40 AIV`） |
+| `HCCL_NPU_SOCKET_PORT_RANGE` | `run_npu_ep.sh` 自动分配（`60000..64999`） | NPU 侧 HCCL 建链端口范围，避免共享服务器争抢默认 `16666` 端口（报错 `EI0020`） |
+| `HCCL_HOST_SOCKET_PORT_RANGE` | `run_npu_ep.sh` 自动分配（`60050..64999`） | Host 侧 HCCL 建链端口范围（需与通信域内全部 Rank 保持一致） |
 
 ---
 

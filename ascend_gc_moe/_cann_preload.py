@@ -322,6 +322,9 @@ def preload_matched_cann_runtime() -> Optional[Path]:
     if (cann_root / "opp").is_dir():
         os.environ["ASCEND_OPP_PATH"] = str(cann_root / "opp")
         os.environ["ASCEND_AICPU_PATH"] = str(cann_root)
+    # 同一通信域各 Rank 需保持一致的端口范围配置；若外部未指定则回退至统一固定区间规避 16666 冲突
+    os.environ.setdefault("HCCL_NPU_SOCKET_PORT_RANGE", "60000-60063")
+    os.environ.setdefault("HCCL_HOST_SOCKET_PORT_RANGE", "60100-60163")
 
     prepend_dirs: List[Path] = [_REPO_ROOT / "build_npu" / "lib"]
     try:

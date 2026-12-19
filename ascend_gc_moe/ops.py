@@ -105,7 +105,8 @@ def release_resources(
     destroy_process_group: bool = False,
 ) -> None:
     """任务完成后一键同步并自动释放 NPU 流、aclgraph、cann-shmem 对称堆、HBM 缓存与 HCCL 通信组。"""
-    if hasattr(torch, "npu"):
+    # 仅在正常集合退出时同步默认 NPU 流；异常退出跳过默认流同步，避免被卡死的 HCCL 通信阻塞资源回收
+    if collective and hasattr(torch, "npu"):
         try:
             if torch.npu.is_available():
                 torch.npu.synchronize()

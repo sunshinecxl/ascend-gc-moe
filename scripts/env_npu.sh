@@ -300,6 +300,12 @@ done
 _gc_moe_ld_merged="${_gc_moe_ld_prepend}${_gc_moe_ld_tail:+:${_gc_moe_ld_tail}}"
 export LD_LIBRARY_PATH="$(_gc_moe_dedup_paths "${_gc_moe_ld_merged}")"
 
+# 规避多进程/共享服务器争抢 HCCL 默认固定端口 16666（报错 EI0020）
+export HCCL_NPU_SOCKET_PORT_RANGE="${HCCL_NPU_SOCKET_PORT_RANGE:-60000-60063}"
+export HCCL_HOST_SOCKET_PORT_RANGE="${HCCL_HOST_SOCKET_PORT_RANGE:-60100-60163}"
+export HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-60}"
+export HCCL_EXEC_TIMEOUT="${HCCL_EXEC_TIMEOUT:-120}"
+
 # 清理临时变量，保持交互式 shell 整洁
 unset _gc_moe_env_src _gc_moe_chosen_env _gc_moe_env_dir _gc_moe_target_cann _gc_moe_cached_cann
 unset _gc_moe_shmem_env _gc_moe_ld_prepend _gc_moe_ld_tail _gc_moe_ld_merged _gc_moe_drv

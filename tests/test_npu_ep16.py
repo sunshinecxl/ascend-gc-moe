@@ -96,7 +96,8 @@ def main():
                 if rank == 0:
                     print(f"[PASS] EP{world_size} NPU replay T={T} (x3): finite & bit-exact, shape={tuple(y.shape)}")
 
-                # 对 T == 8 跨全部 Rank 汇总输入/权重/输出，与纯 FP32 参考实现比对余弦相似度与 RelL2
+                # 对 T == 8 跨全部 Rank 仅汇总轻量的输入/元数据/输出（< 1MB），
+                # 在 rank 0 CPU 上按相同随机种子确定性重建全量权重，节省每卡 ~4.8GB 临时 HBM 与 77GB HCCL 传输
                 if T == 8:
                     gathered_x = [torch.empty_like(x_int8) for _ in range(world_size)]
                     gathered_x_sc = [torch.empty_like(x_scale) for _ in range(world_size)]
@@ -104,26 +105,11 @@ def main():
                     gathered_tw = [torch.empty_like(topk_w) for _ in range(world_size)]
                     gathered_y = [torch.empty_like(y) for _ in range(world_size)]
 
-                    w1_dev = w1_local.to(device).contiguous()
-                    w2_dev = w2_local.to(device).contiguous()
-                    w1_sc_gdev = w1_sc.to(device).contiguous()
-                    w2_sc_gdev = w2_sc.to(device).contiguous()
-                    gathered_w1 = [torch.empty_like(w1_dev) for _ in range(world_size)]
-                    gathered_w2 = [torch.empty_like(w2_dev) for _ in range(world_size)]
-                    gathered_w1_sc = [torch.empty_like(w1_sc_gdev) for _ in range(world_size)]
-                    gathered_w2_sc = [torch.empty_like(w2_sc_gdev) for _ in range(world_size)]
-
                     dist.all_gather(gathered_x, x_int8.contiguous())
                     dist.all_gather(gathered_x_sc, x_scale.contiguous())
                     dist.all_gather(gathered_idx, topk_idx.contiguous())
                     dist.all_gather(gathered_tw, topk_w.contiguous())
                     dist.all_gather(gathered_y, y.contiguous())
-                    dist.all_gather(gathered_w1, w1_dev)
-                    dist.all_gather(gathered_w2, w2_dev)
-                    dist.all_gather(gathered_w1_sc, w1_sc_gdev)
-                    dist.all_gather(gathered_w2_sc, w2_sc_gdev)
-
-                    del w1_dev, w2_dev, w1_sc_gdev, w2_sc_gdev
 
                     ok_flag = torch.tensor([1], dtype=torch.int32, device=device)
                     if rank == 0:
@@ -132,10 +118,29 @@ def main():
                         idx_all_cpu = torch.stack([t.cpu() for t in gathered_idx], dim=0)
                         tw_all_cpu = torch.stack([t.cpu() for t in gathered_tw], dim=0)
                         y_all_cpu = torch.stack([t.cpu() for t in gathered_y], dim=0).float()
-                        w1_all_cpu = torch.cat([t.cpu() for t in gathered_w1], dim=0)
-                        w2_all_cpu = torch.cat([t.cpu() for t in gathered_w2], dim=0)
-                        w1_sc_all_cpu = torch.cat([t.cpu() for t in gathered_w1_sc], dim=0)
-                        w2_sc_all_cpu = torch.cat([t.cpu() for t in gathered_w2_sc], dim=0)
+
+                        w1_list, w2_list, w1_sc_list, w2_sc_list = [], [], [], []
+                        for r in range(world_size):
+                            torch.manual_seed(42 + r)
+                            w1_r = torch.randint(-40, 41, (e_local, 2 * I, H), dtype=torch.int8)
+                            w2_r = torch.randint(-40, 41, (e_local, H, I), dtype=torch.int8)
+                            w1_sc_r = torch.empty((e_local, 2 * I), dtype=torch.float32).uniform_(0.005, 0.02)
+                            w2_sc_r = torch.empty((e_local, H), dtype=torch.float32).uniform_(0.005, 0.02)
+                            w1_list.append(w1_r)
+                            w2_list.append(w2_r)
+                            w1_sc_list.append(w1_sc_r)
+                            w2_sc_list.append(w2_sc_r)
+                        w1_all_cpu = torch.cat(w1_list, dim=0)
+                        w2_all_cpu = torch.cat(w2_list, dim=0)
+                        w1_sc_all_cpu = torch.cat(w1_sc_list, dim=0)
+                        w2_sc_all_cpu = torch.cat(w2_sc_list, dim=0)
+                        del w1_list, w2_list, w1_sc_list, w2_sc_list
+
+                        # 校验 rank 0 重建分片与本地真实权重逐比特一致
+                        assert torch.equal(w1_all_cpu[:e_local], w1_local), "Rank 0 w1 reconstruction mismatch"
+                        assert torch.equal(w2_all_cpu[:e_local], w2_local), "Rank 0 w2 reconstruction mismatch"
+                        assert torch.equal(w1_sc_all_cpu[:e_local], w1_sc), "Rank 0 w1_sc reconstruction mismatch"
+                        assert torch.equal(w2_sc_all_cpu[:e_local], w2_sc), "Rank 0 w2_sc reconstruction mismatch"
 
                         y_ref = ascend_gc_moe.reference_w8a8_moe_forward(
                             x_all_cpu, x_sc_all_cpu, idx_all_cpu, tw_all_cpu,
@@ -164,10 +169,7 @@ def main():
                             w1_all_cpu, w2_all_cpu, w1_sc_all_cpu, w2_sc_all_cpu, y_ref,
                         )
 
-                    del (
-                        gathered_x, gathered_x_sc, gathered_idx, gathered_tw, gathered_y,
-                        gathered_w1, gathered_w2, gathered_w1_sc, gathered_w2_sc,
-                    )
+                    del gathered_x, gathered_x_sc, gathered_idx, gathered_tw, gathered_y
                     dist.broadcast(ok_flag, src=0)
                     assert int(ok_flag.item()) == 1, f"EP{world_size} T={T} accuracy check failed against FP32 ref"
 
@@ -180,7 +182,7 @@ def main():
             symm_buf,
             collective=task_ok,
             empty_cache=True,
-            destroy_process_group=True,
+            destroy_process_group=task_ok,
         )
         if rank == 0 and task_ok:
             print("[Cleanup] Released NPU streams, aclgraph, cann-shmem heap, HBM cache, and HCCL group.")

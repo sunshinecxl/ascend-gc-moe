@@ -112,7 +112,7 @@ def benchmark_gc_moe(T_list=(1, 2, 4, 8, 16, 32, 64, 128, 256)):
             symm_buf,
             collective=task_ok,
             empty_cache=True,
-            destroy_process_group=True,
+            destroy_process_group=task_ok,
         )
         if rank == 0 and task_ok:
             print("[Cleanup] Released NPU streams, aclgraph, cann-shmem heap, HBM cache, and HCCL group.")

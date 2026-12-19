@@ -221,18 +221,20 @@ void AscendGreenContextPair::LaunchEager(
         // 避免 Role 2 抢先占满 FFTS 调度队列导致 Role 1 无法启动而死锁。
         {
             ScopedStreamResGuard guard(comm_stream);
-            ACLRT_LAUNCH_KERNEL(role1_dispatch_kernel)(
-                comm_aivs, comm_stream, args.symm_base, tiling_gm);
+            CheckAcl(static_cast<aclError>(ACLRT_LAUNCH_KERNEL(role1_dispatch_kernel)(
+                         comm_aivs, comm_stream, args.symm_base, tiling_gm)),
+                     "Launch role1_dispatch_kernel failed");
         }
         CheckAcl(aclrtRecordEvent(disp_ev, comm_stream), "Record ev_disp_done failed");
 
         {
             ScopedStreamResGuard guard(comp_stream);
-            ACLRT_LAUNCH_KERNEL(role2_compute_kernel)(
-                comp_aics, comp_stream, args.symm_base,
-                args.w1_routed_nz, args.w2_routed_nz, args.w1_routed_scale, args.w2_routed_scale,
-                args.w1_shared_nz, args.w2_shared_nz, args.w1_shared_scale, args.w2_shared_scale,
-                tiling_gm);
+            CheckAcl(static_cast<aclError>(ACLRT_LAUNCH_KERNEL(role2_compute_kernel)(
+                         comp_aics, comp_stream, args.symm_base,
+                         args.w1_routed_nz, args.w2_routed_nz, args.w1_routed_scale, args.w2_routed_scale,
+                         args.w1_shared_nz, args.w2_shared_nz, args.w1_shared_scale, args.w2_shared_scale,
+                         tiling_gm)),
+                     "Launch role2_compute_kernel failed");
         }
         if (root_stream != comp_stream) {
             CheckAcl(aclrtRecordEvent(comp_ev, comp_stream), "Record ev_comp_done failed");
@@ -243,20 +245,23 @@ void AscendGreenContextPair::LaunchEager(
         if (root_stream != comp_stream) {
             CheckAcl(aclrtStreamWaitEvent(root_stream, comp_ev), "Wait ev_comp_done failed");
         }
-        ACLRT_LAUNCH_KERNEL(role3_finalize_kernel)(
-            args.tiling.finalize_aivs, root_stream,
-            args.symm_base, args.y_out_bf16, tiling_gm);
+        CheckAcl(static_cast<aclError>(ACLRT_LAUNCH_KERNEL(role3_finalize_kernel)(
+                     args.tiling.finalize_aivs, root_stream,
+                     args.symm_base, args.y_out_bf16, tiling_gm)),
+                 "Launch role3_finalize_kernel failed");
     } else {
         // Mode B：单根空间切分保底路径，在 root_stream 上顺序下发混合核组算子与 Role 3
         uint32_t total_groups = g_comm + comp_aics;
-        ACLRT_LAUNCH_KERNEL(role12_spatial_kernel)(
-            total_groups, root_stream, args.symm_base,
-            args.w1_routed_nz, args.w2_routed_nz, args.w1_routed_scale, args.w2_routed_scale,
-            args.w1_shared_nz, args.w2_shared_nz, args.w1_shared_scale, args.w2_shared_scale,
-            tiling_gm);
-        ACLRT_LAUNCH_KERNEL(role3_finalize_kernel)(
-            args.tiling.finalize_aivs, root_stream,
-            args.symm_base, args.y_out_bf16, tiling_gm);
+        CheckAcl(static_cast<aclError>(ACLRT_LAUNCH_KERNEL(role12_spatial_kernel)(
+                     total_groups, root_stream, args.symm_base,
+                     args.w1_routed_nz, args.w2_routed_nz, args.w1_routed_scale, args.w2_routed_scale,
+                     args.w1_shared_nz, args.w2_shared_nz, args.w1_shared_scale, args.w2_shared_scale,
+                     tiling_gm)),
+                 "Launch role12_spatial_kernel failed");
+        CheckAcl(static_cast<aclError>(ACLRT_LAUNCH_KERNEL(role3_finalize_kernel)(
+                     args.tiling.finalize_aivs, root_stream,
+                     args.symm_base, args.y_out_bf16, tiling_gm)),
+                 "Launch role3_finalize_kernel failed");
     }
 }
 

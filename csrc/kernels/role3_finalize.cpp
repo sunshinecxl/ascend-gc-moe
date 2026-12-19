@@ -22,10 +22,11 @@ public:
         core_id_ = core_id;
         num_aivs_ = num_aivs;
 
-        // UB 容量预算：16KB BF16 读入块 + 32KB FP32 累加块 = 48KB（远小于单 AIV 192KB 上限）
+        // UB 容量预算：16KB VECIN + 32KB FP32 累加 + 16KB VECOUT = 64KB（远小于单 AIV 192KB 上限）
         if ASCEND_IS_AIV {
-            pipe_.InitBuffer(ub_bf16_buf_, 16 * 1024);
+            pipe_.InitBuffer(ub_in_buf_, 16 * 1024);
             pipe_.InitBuffer(ub_fp32_buf_, 32 * 1024);
+            pipe_.InitBuffer(ub_out_buf_, 16 * 1024);
         }
     }
 
@@ -99,7 +100,8 @@ public:
                 __gm__ const uint16_t* combine_buf = reinterpret_cast<__gm__ const uint16_t*>(
                     symm_base_ + tiling_.off_combine_buf[parity]);
 
-                auto bf16_ub = ub_bf16_buf_.Get<uint16_t>();
+                auto bf16_in_ub = ub_in_buf_.Get<uint16_t>();
+                auto bf16_out_ub = ub_out_buf_.Get<uint16_t>();
                 auto fp32_ub = ub_fp32_buf_.Get<float>();
 
                 // 按 Token 粒度精确等待真正持有该 Token 专家的源 PE（跳过空转无关 PE）
@@ -133,9 +135,9 @@ public:
                             if (exp_id >= 0 && static_cast<uint32_t>(exp_id) < tiling_.num_experts) {
                                 const __gm__ uint16_t* slot_ptr = combine_buf +
                                     (static_cast<uint64_t>(t) * combine_slots + j) * H + h0;
-                                GcCopyGmToUb(bf16_ub, slot_ptr, ch);
+                                GcCopyGmToUb(bf16_in_ub, slot_ptr, ch);
                                 for (uint32_t c = 0; c < ch; ++c) {
-                                    fp32_ub.SetValue(c, fp32_ub.GetValue(c) + BF16ToFloat(bf16_ub.GetValue(c)));
+                                    fp32_ub.SetValue(c, fp32_ub.GetValue(c) + BF16ToFloat(bf16_in_ub.GetValue(c)));
                                 }
                             }
                         }
@@ -144,16 +146,16 @@ public:
                         if (has_shared) {
                             const __gm__ uint16_t* shared_ptr = combine_buf +
                                 (static_cast<uint64_t>(t) * combine_slots + k) * H + h0;
-                            GcCopyGmToUb(bf16_ub, shared_ptr, ch);
+                            GcCopyGmToUb(bf16_in_ub, shared_ptr, ch);
                             for (uint32_t c = 0; c < ch; ++c) {
-                                fp32_ub.SetValue(c, fp32_ub.GetValue(c) + BF16ToFloat(bf16_ub.GetValue(c)));
+                                fp32_ub.SetValue(c, fp32_ub.GetValue(c) + BF16ToFloat(bf16_in_ub.GetValue(c)));
                             }
                         }
 
                         for (uint32_t c = 0; c < ch; ++c) {
-                            bf16_ub.SetValue(c, FloatToBF16Rint(fp32_ub.GetValue(c)));
+                            bf16_out_ub.SetValue(c, FloatToBF16Rint(fp32_ub.GetValue(c)));
                         }
-                        GcCopyUbToGm(y_out_bf16_ + static_cast<uint64_t>(t) * H + h0, bf16_ub, ch);
+                        GcCopyUbToGm(y_out_bf16_ + static_cast<uint64_t>(t) * H + h0, bf16_out_ub, ch);
                     }
                 }
             }
@@ -176,8 +178,9 @@ private:
     uint32_t num_aivs_ = 36;
 
     AscendC::TPipe pipe_;
-    AscendC::TBuf<AscendC::TPosition::VECIN> ub_bf16_buf_;
+    AscendC::TBuf<AscendC::TPosition::VECIN> ub_in_buf_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub_fp32_buf_;
+    AscendC::TBuf<AscendC::TPosition::VECOUT> ub_out_buf_;
 };
 
 } // namespace ascend_gc_moe

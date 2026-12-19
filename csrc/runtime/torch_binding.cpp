@@ -217,9 +217,11 @@ void PyLaunchW8A8GcMoe(
     // 将调用方输入异步拷贝进对称堆的预设偏移区域，随后按 Heuristic BlockM 驱动图捕获或重放
     auto copy_in = [&](uint64_t off, const torch::Tensor& src) {
         if (src.numel() == 0) return;
-        aclrtMemcpyAsync(holder->ws.local_base + off, src.nbytes(),
-                         src.data_ptr(), src.nbytes(),
-                         ACL_MEMCPY_DEVICE_TO_DEVICE, stream);
+        auto contig = src.contiguous();
+        aclError err = aclrtMemcpyAsync(holder->ws.local_base + off, contig.nbytes(),
+                                        contig.data_ptr(), contig.nbytes(),
+                                        ACL_MEMCPY_DEVICE_TO_DEVICE, stream);
+        TORCH_CHECK(err == ACL_SUCCESS, "aclrtMemcpyAsync copy_in failed (aclError=", static_cast<int>(err), ")");
     };
     copy_in(holder->layout.off_input_x, x_int8.contiguous());
     copy_in(holder->layout.off_input_scale, x_scale.contiguous());

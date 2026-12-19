@@ -49,10 +49,12 @@ public:
             pipe_.InitBuffer(l0b_buf_, 16 * 1024);
             pipe_.InitBuffer(l0c_buf_, 32 * 1024);
         } else {
-            // AIV 严格 UB 容量预算：48KB + 16KB + 32KB = 96KB（远小于单 AIV 192KB 上限）
-            pipe_.InitBuffer(ub_vec_a_, 48 * 1024);
-            pipe_.InitBuffer(ub_vec_b_, 16 * 1024);
-            pipe_.InitBuffer(ub_scatter_buf_, 32 * 1024);
+            // AIV 严格 UB 容量预算：32KB VECIN + 48KB VECCALC + 1KB 私有 mid_scale + 32KB VECOUT = 113KB（<< 192KB 上限）
+            // 严格区分 VECIN/VECCALC/VECOUT 以满足 CANN 9.2.0 DataCopy TPosition 约束，并消除双 AIV 写 GM mid_scale 的 64B 伪共享
+            pipe_.InitBuffer(ub_in_buf_, 32 * 1024);
+            pipe_.InitBuffer(ub_calc_buf_, 48 * 1024);
+            pipe_.InitBuffer(ub_mid_scale_buf_, 1024);
+            pipe_.InitBuffer(ub_out_buf_, 32 * 1024);
         }
     }
 
@@ -60,6 +62,8 @@ public:
         __gm__ AscendSymmHeader* hdr = GetLocalHeader(symm_base_);
         const uint32_t parity = static_cast<uint32_t>(GcLoadSignal(&hdr->recv_parity) & 1LL);
         const int64_t epoch = GcLoadSignal(&hdr->role3_epoch) + 1;
+        // 核启动前失效 Scalar DCache，防止 Phase A 读取到 Host 异步拷贝前的旧 local_sc 缓存
+        GcFlushScalarCache(symm_base_);
 
         const uint32_t B_M = tiling_.block_m;
         const uint32_t H = tiling_.hidden;
@@ -77,7 +81,6 @@ public:
 
         __gm__ int32_t* w1_i32_out = reinterpret_cast<__gm__ int32_t*>(l2_grp);
         __gm__ int8_t* mid_int8 = reinterpret_cast<__gm__ int8_t*>(l2_grp + w1_out_bytes);
-        __gm__ float* mid_scale = reinterpret_cast<__gm__ float*>(l2_grp + w1_out_bytes + mid_i8_bytes);
         __gm__ int32_t* w2_i32_out = reinterpret_cast<__gm__ int32_t*>(
             l2_grp + w1_out_bytes + mid_i8_bytes + mid_sc_bytes);
 
@@ -116,21 +119,28 @@ public:
                     AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FLAG_W1_DONE);
                     AscendC::PipeBarrier<PIPE_ALL>();
                     RunAivSwiGLURequant(w1_i32_out, x_sc_block, w1_shared_scale_, nullptr,
-                                        mid_int8, mid_scale, valid_m, I);
+                                        mid_int8, valid_m, I);
                     AscendC::PipeBarrier<PIPE_ALL>();
                     AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(FLAG_MID_READY);
 
                     AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FLAG_W2_DONE);
                     AscendC::PipeBarrier<PIPE_ALL>();
                     uint32_t sub = GetMixSubAivId();
-                    auto sc_ub = ub_scatter_buf_.Get<uint16_t>();
+                    auto sc_ub = ub_out_buf_.Get<uint16_t>();
+                    auto mid_scale_ub = ub_mid_scale_buf_.Get<float>();
+                    constexpr uint32_t kScatterChunkH = 8192u; // 8192 * 2B = 16KB <= 32KB ub_out_buf_
                     for (uint32_t r = sub; r < valid_m; r += 2u) {
                         __gm__ uint16_t* dst_slot = combine_local +
                             (static_cast<uint64_t>(t0 + r) * combine_slots + k) * H;
-                        DequantW2RowToUbBf16(sc_ub, w2_i32_out + static_cast<uint64_t>(r) * H,
-                                             mid_scale[r], w2_shared_scale_, H);
-                        AscendC::PipeBarrier<PIPE_ALL>();
-                        GcCopyUbToGm(dst_slot, sc_ub, H);
+                        const __gm__ int32_t* w2_row = w2_i32_out + static_cast<uint64_t>(r) * H;
+                        float row_mid_sc = mid_scale_ub.GetValue(r);
+                        for (uint32_t h0 = 0; h0 < H; h0 += kScatterChunkH) {
+                            uint32_t ch = H - h0;
+                            if (ch > kScatterChunkH) ch = kScatterChunkH;
+                            DequantW2RowChunkToUbBf16(sc_ub, w2_row + h0, row_mid_sc, w2_shared_scale_ + h0, ch);
+                            AscendC::PipeBarrier<PIPE_ALL>();
+                            GcCopyUbToGm(dst_slot + h0, sc_ub, ch);
+                        }
                     }
                     AscendC::PipeBarrier<PIPE_ALL>();
                     AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(FLAG_SCATTER_DONE);
@@ -246,7 +256,7 @@ public:
 
                 const __gm__ float* exp_w1_sc = w1_routed_scale_ + static_cast<uint64_t>(loc_e) * (2u * I);
                 RunAivSwiGLURequant(w1_i32_out, x_sc_block, exp_w1_sc, meta_block,
-                                    mid_int8, mid_scale, valid_m, I);
+                                    mid_int8, valid_m, I);
                 AscendC::PipeBarrier<PIPE_ALL>();
                 AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(FLAG_MID_READY);
 
@@ -254,18 +264,28 @@ public:
                 AscendC::PipeBarrier<PIPE_ALL>();
                 // Direct Partial Scatter：组内双 AIV 分工把 BF16 部分和直推到源 Die 的 combine_buf 槽位
                 uint32_t sub = GetMixSubAivId();
-                auto sc_ub = ub_scatter_buf_.Get<uint16_t>();
+                auto sc_ub = ub_out_buf_.Get<uint16_t>();
+                auto mid_scale_ub = ub_mid_scale_buf_.Get<float>();
                 const __gm__ float* exp_w2_sc = w2_routed_scale_ + static_cast<uint64_t>(loc_e) * H;
+                constexpr uint32_t kScatterChunkH = 8192u; // 8192 * 2B = 16KB <= 32KB ub_out_buf_
                 for (uint32_t r = sub; r < valid_m; r += 2u) {
                     RoutedTokenMeta m = LoadRoutedTokenMeta(meta_block[r]);
                     if (m.src_pe >= 0 && m.src_token >= 0 && m.topk_slot >= 0) {
                         uint64_t dst_off = tiling_.off_combine_buf[parity] +
                             (static_cast<uint64_t>(m.src_token) * combine_slots +
                              static_cast<uint64_t>(m.topk_slot)) * H * sizeof(uint16_t);
-                        DequantW2RowToUbBf16(sc_ub, w2_i32_out + static_cast<uint64_t>(r) * H,
-                                             mid_scale[r], exp_w2_sc, H);
-                        AscendC::PipeBarrier<PIPE_ALL>();
-                        GcRemoteScatterFromUb(hdr, static_cast<uint32_t>(m.src_pe), dst_off, sc_ub, H);
+                        const __gm__ int32_t* w2_row = w2_i32_out + static_cast<uint64_t>(r) * H;
+                        float row_mid_sc = mid_scale_ub.GetValue(r);
+                        for (uint32_t h0 = 0; h0 < H; h0 += kScatterChunkH) {
+                            uint32_t ch = H - h0;
+                            if (ch > kScatterChunkH) ch = kScatterChunkH;
+                            DequantW2RowChunkToUbBf16(sc_ub, w2_row + h0, row_mid_sc, exp_w2_sc + h0, ch);
+                            AscendC::PipeBarrier<PIPE_ALL>();
+                            GcRemoteScatterFromUb(
+                                hdr, static_cast<uint32_t>(m.src_pe),
+                                dst_off + static_cast<uint64_t>(h0) * sizeof(uint16_t),
+                                sc_ub, ch);
+                        }
                     }
                 }
 #if defined(ASCEND_NPU) && defined(USE_ACLSHMEM_DEVICE_API)
@@ -391,17 +411,17 @@ private:
         const __gm__ float* exp_w1_scale,
         const __gm__ RoutedTokenMeta* meta_block,
         __gm__ int8_t* mid_int8,
-        __gm__ float* mid_scale,
         uint32_t valid_m,
         uint32_t I) {
         if ASCEND_IS_AIV {
         const uint32_t sub = GetMixSubAivId();
         const uint32_t n_pairs = I / 16u;
-        auto gate_up_ub = ub_vec_a_.Get<float>();
-        auto i8_ub = ub_vec_b_.Get<int8_t>();
-        // 复用当前阶段空闲的 ub_scatter_buf_（32KB）通过 PIPE_MTE2 分片搬运 w1_i32_out，彻底规避 Scalar DCache 脏缓存
-        auto w1_ub = ub_scatter_buf_.Get<int32_t>();
-        constexpr uint32_t kPairsChunk = 128u; // 128 * 32 * 4B = 16KB << 32KB ub_scatter_buf_
+        auto gate_up_ub = ub_calc_buf_.Get<float>();
+        auto mid_scale_ub = ub_mid_scale_buf_.Get<float>();
+        auto i8_ub = ub_out_buf_.Get<int8_t>();
+        // 通过 TPosition::VECIN 的 ub_in_buf_（32KB）分片搬运 w1_i32_out，满足 CANN 9.2.0 DataCopy GM->UB 约束
+        auto w1_ub = ub_in_buf_.Get<int32_t>();
+        constexpr uint32_t kPairsChunk = 128u; // 128 * 32 * 4B = 16KB << 32KB ub_in_buf_
 
         for (uint32_t r = sub; r < valid_m; r += 2u) {
             float asc = x_sc_block[r];
@@ -409,7 +429,7 @@ private:
             const __gm__ int32_t* src_row = w1_i32_out + static_cast<uint64_t>(r) * (2u * I);
             __gm__ int8_t* dst_row = mid_int8 + static_cast<uint64_t>(r) * I;
 
-            // 第一遍：通过 GcCopyGmToUb(PIPE_MTE2) 读取 W1 INT32 输出，反量化后计算 SwiGLU * route_weight 并归约绝对最大值
+            // 第一遍：通过 GcCopyGmToUb(PIPE_MTE2, VECIN) 读取 W1 INT32 输出，反量化后计算 SwiGLU * route_weight 并归约绝对最大值
             float amax = 1e-10f;
             for (uint32_t np0 = 0; np0 < n_pairs; np0 += kPairsChunk) {
                 uint32_t np_cnt = n_pairs - np0;
@@ -432,10 +452,10 @@ private:
                 }
             }
 
-            // 第二遍：逐行动态对称 INT8 量化并写回 mid_int8 / mid_scale
+            // 第二遍：逐行动态对称 INT8 量化，mid_scale 暂存核内私有 UB，mid_int8 经 VECOUT 写回 L2
             float sc = amax / 127.0f;
             float inv_sc = 1.0f / sc;
-            mid_scale[r] = sc;
+            mid_scale_ub.SetValue(r, sc);
             for (uint32_t i = 0; i < I; ++i) {
                 float qf = static_cast<float>(RoundHalfToEvenI32(gate_up_ub.GetValue(i) * inv_sc));
                 if (qf > 127.0f) qf = 127.0f;
@@ -447,22 +467,22 @@ private:
         }
     }
 
-    __aicore__ inline void DequantW2RowToUbBf16(
+    __aicore__ inline void DequantW2RowChunkToUbBf16(
         AscendC::LocalTensor<uint16_t> dst_bf16_ub,
-        const __gm__ int32_t* w2_row_i32,
+        const __gm__ int32_t* w2_chunk_i32,
         float row_mid_scale,
-        const __gm__ float* exp_w2_scale,
-        uint32_t H) {
+        const __gm__ float* exp_w2_scale_chunk,
+        uint32_t chunk_h) {
         if ASCEND_IS_AIV {
-        auto i32_ub = ub_vec_a_.Get<int32_t>();
-        constexpr uint32_t kChunk = 4096u; // 16KB << 48KB ub_vec_a_
-        for (uint32_t h0 = 0; h0 < H; h0 += kChunk) {
-            uint32_t ch = H - h0;
-            if (ch > kChunk) ch = kChunk;
-            GcCopyGmToUb(i32_ub, w2_row_i32 + h0, ch);
+        auto i32_ub = ub_in_buf_.Get<int32_t>(); // VECIN（32KB = 8192 * int32）
+        constexpr uint32_t kLoadChunk = 4096u;    // 16KB <= 32KB ub_in_buf_
+        for (uint32_t h0 = 0; h0 < chunk_h; h0 += kLoadChunk) {
+            uint32_t ch = chunk_h - h0;
+            if (ch > kLoadChunk) ch = kLoadChunk;
+            GcCopyGmToUb(i32_ub, w2_chunk_i32 + h0, ch);
             AscendC::PipeBarrier<PIPE_ALL>();
             for (uint32_t c = 0; c < ch; ++c) {
-                float val = static_cast<float>(i32_ub.GetValue(c)) * row_mid_scale * exp_w2_scale[h0 + c];
+                float val = static_cast<float>(i32_ub.GetValue(c)) * row_mid_scale * exp_w2_scale_chunk[h0 + c];
                 dst_bf16_ub.SetValue(h0 + c, FloatToBF16Rint(val));
             }
         }
@@ -589,9 +609,10 @@ private:
     AscendC::TBuf<AscendC::TPosition::A2> l0a_buf_;
     AscendC::TBuf<AscendC::TPosition::B2> l0b_buf_;
     AscendC::TBuf<AscendC::TPosition::CO1> l0c_buf_;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> ub_vec_a_;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> ub_vec_b_;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> ub_scatter_buf_;
+    AscendC::TBuf<AscendC::TPosition::VECIN> ub_in_buf_;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> ub_calc_buf_;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> ub_mid_scale_buf_;
+    AscendC::TBuf<AscendC::TPosition::VECOUT> ub_out_buf_;
 };
 
 } // namespace ascend_gc_moe

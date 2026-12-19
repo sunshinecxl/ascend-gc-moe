@@ -168,18 +168,21 @@ template <typename T>
 class LocalTensor {
 public:
     LocalTensor() = default;
-    LocalTensor(T* ptr, size_t len) : ptr_(ptr), len_(len) {}
+    LocalTensor(T* ptr, size_t len, TPosition pos = TPosition::VECCALC)
+        : ptr_(ptr), len_(len), pos_(pos) {}
     T* GetPhyAddr() const { return ptr_; }
     T* data() const { return ptr_; }
     size_t GetSize() const { return len_; }
+    TPosition GetPosition() const { return pos_; }
     void SetValue(size_t idx, T v) { ptr_[idx] = v; }
     T GetValue(size_t idx) const { return ptr_[idx]; }
     LocalTensor<T> operator[](size_t offset) const {
-        return LocalTensor<T>(ptr_ + offset, len_ > offset ? len_ - offset : 0);
+        return LocalTensor<T>(ptr_ + offset, len_ > offset ? len_ - offset : 0, pos_);
     }
 private:
     T* ptr_ = nullptr;
     size_t len_ = 0;
+    TPosition pos_ = TPosition::VECCALC;
 };
 
 template <typename T>
@@ -213,7 +216,7 @@ public:
     }
     template <typename T>
     LocalTensor<T> Get() {
-        return LocalTensor<T>(reinterpret_cast<T*>(ptr_), bytes_ / sizeof(T));
+        return LocalTensor<T>(reinterpret_cast<T*>(ptr_), bytes_ / sizeof(T), POS);
     }
     size_t GetBytes() const { return bytes_; }
 private:
@@ -285,16 +288,26 @@ private:
 
 template <typename T>
 inline void DataCopy(LocalTensor<T> dst, GlobalTensor<T> src, uint32_t count) {
+    TPosition pos = dst.GetPosition();
+    if (pos != TPosition::VECIN && pos != TPosition::A1 && pos != TPosition::B1) {
+        throw std::runtime_error("SimDataCopy GM->Local requires TPosition::VECIN, A1, or B1");
+    }
     std::memcpy(dst.GetPhyAddr(), src.GetPhyAddr(), static_cast<size_t>(count) * sizeof(T));
 }
 
 template <typename T>
 inline void DataCopy(GlobalTensor<T> dst, LocalTensor<T> src, uint32_t count) {
+    if (src.GetPosition() != TPosition::VECOUT) {
+        throw std::runtime_error("SimDataCopy Local->GM requires TPosition::VECOUT");
+    }
     std::memcpy(dst.GetPhyAddr(), src.GetPhyAddr(), static_cast<size_t>(count) * sizeof(T));
 }
 
 template <typename T>
 inline void DataCopy(LocalTensor<T> dst, LocalTensor<T> src, uint32_t count) {
+    if (src.GetPosition() == TPosition::VECIN && dst.GetPosition() == TPosition::VECOUT) {
+        throw std::runtime_error("SimDataCopy forbids direct VECIN->VECOUT copy (use VECCALC or vector op)");
+    }
     std::memcpy(dst.GetPhyAddr(), src.GetPhyAddr(), static_cast<size_t>(count) * sizeof(T));
 }
 

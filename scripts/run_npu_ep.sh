@@ -157,6 +157,8 @@ if _need_kernel_rebuild; then
   cmake "${_cmake_args[@]}"
   cmake --build "${ROOT}/build_npu" --target gc_moe_kernels -j"${GC_MOE_BUILD_JOBS:-8}"
   _force_ext_rebuild=1
+else
+  echo "=== [Rebuild] gc_moe_kernels is up-to-date (git=$(git -C "${ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)) ==="
 fi
 
 # 仅在 build_npu 已编译完成且检测到 Host 侧 C++ 源码或核库更新时，自动增量重编 ascend_gc_moe_ext
@@ -261,7 +263,10 @@ for port in (pref, 0):
   EXTRA_TORCHRUN_ARGS+=("--master_port=${FREE_MASTER_PORT}")
 fi
 
+# 避免 torchrun 默认将 OMP_NUM_THREADS 压成 1 导致 CPU 权重预打包与 FP32 参考计算过慢
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 FIRST_LD="${LD_LIBRARY_PATH%%:*}"
+echo "=== [Env] GIT_REV=$(git -C "${ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown) | OMP_NUM_THREADS=${OMP_NUM_THREADS} ==="
 echo "=== [Env] ASCEND_HOME_PATH=${ASCEND_HOME_PATH:-unknown} ==="
 echo "=== [Env] SHMEM_HOME=${SHMEM_HOME:-unknown} ==="
 echo "=== [Env] LD_LIBRARY_PATH[0]=${FIRST_LD:-empty} ==="

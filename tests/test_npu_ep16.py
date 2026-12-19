@@ -66,6 +66,22 @@ def main():
                 topk_w = torch.softmax(torch.randn((T, k), dtype=torch.float32, device=device), dim=-1)
                 y = torch.empty((T, H), dtype=torch.bfloat16, device=device)
 
+                # 对 T == 8 先执行 1 次 Eager 路径校验（对比 Eager 与 aclgraph 输出是否逐比特一致）
+                y_eager = None
+                if T == 8:
+                    y_eager = torch.empty((T, H), dtype=torch.bfloat16, device=device)
+                    ascend_gc_moe.w8a8_gc_moe(
+                        y_eager, x_int8, x_scale, topk_idx, topk_w,
+                        w1_nz, w2_nz, w1_sc_inter, w2_sc_dev, symm_buf,
+                        shared_w1_nz=sw1_nz, shared_w2_nz=sw2_nz,
+                        shared_w1_scale=sw1_sc_inter, shared_w2_scale=sw2_sc_dev,
+                        use_aclgraph=False,
+                    )
+                    torch.npu.synchronize()
+                    assert torch.isfinite(y_eager).all(), f"Non-finite eager output on rank {rank}, T={T}"
+                    eager_max = y_eager.float().abs().max().item()
+                    assert eager_max > 0.0, f"All-zero eager output on rank {rank}, T={T}"
+
                 # 连续执行 3 次（第 1 次捕获并执行，第 2/3 次跨 parity 双缓冲零 Host 重置重放 aclgraph）
                 y_first = None
                 for rep in range(3):
@@ -78,15 +94,24 @@ def main():
                     )
                     torch.npu.synchronize()
                     assert torch.isfinite(y).all(), f"Non-finite output on rank {rank}, T={T}, rep={rep}"
+                    y_max = y.float().abs().max().item()
+                    assert y_max > 0.0, f"All-zero output on rank {rank}, T={T}, rep={rep}"
                     if rep == 0:
                         y_first = y.clone()
+                        if y_eager is not None:
+                            assert torch.equal(y_eager, y), (
+                                f"Eager vs aclgraph mismatch on rank {rank}, T={T}"
+                            )
                     else:
                         assert torch.equal(y_first, y), (
                             f"Non-deterministic aclgraph replay on rank {rank}, T={T}, rep={rep}"
                         )
 
                 if rank == 0:
-                    print(f"[PASS] EP{world_size} NPU replay T={T} (x3): finite & bit-exact, shape={tuple(y.shape)}", flush=True)
+                    print(
+                        f"[PASS] EP{world_size} NPU replay T={T} (x3): finite, non-zero (max_abs={y.float().abs().max().item():.4f}) & bit-exact, shape={tuple(y.shape)}",
+                        flush=True,
+                    )
 
                 # 对 T == 8 跨全部 Rank 仅汇总轻量的输入/元数据/输出（< 1MB），
                 # 在 rank 0 CPU 上按相同随机种子确定性重建全量权重，节省每卡 ~4.8GB 临时 HBM 与 77GB HCCL 传输
@@ -150,9 +175,10 @@ def main():
                             torch.linalg.norm(flat_npu - flat_ref)
                             / (torch.linalg.norm(flat_ref) + 1e-12)
                         ).item()
+                        max_abs = (flat_npu - flat_ref).abs().max().item()
                         print(
                             f"[Check] EP{world_size} T={T} vs FP32 ref: "
-                            f"cos_sim={cos_sim:.6f}, rel_l2={rel_l2:.6f}",
+                            f"cos_sim={cos_sim:.6f}, rel_l2={rel_l2:.6f}, max_abs={max_abs:.6f}",
                             flush=True,
                         )
                         if not (cos_sim > 0.98 and rel_l2 < 0.08):
@@ -166,7 +192,7 @@ def main():
                     dist.broadcast(ok_flag, src=0)
                     assert int(ok_flag.item()) == 1, f"EP{world_size} T={T} accuracy check failed against FP32 ref"
 
-                del x_int8, x_scale, topk_idx, topk_w, y, y_first
+                del x_int8, x_scale, topk_idx, topk_w, y, y_first, y_eager
 
             del w1_nz, w2_nz, w1_sc_inter, w2_sc_dev, sw1_nz, sw2_nz, sw1_sc_inter, sw2_sc_dev
         task_ok = True

@@ -76,6 +76,7 @@ __aicore__ inline AscendGCMoeTiling LoadTilingFromGm(GM_ADDR tiling_gm) {
         GcDcciInvalid(reinterpret_cast<const __gm__ CachelineSignal*>(tiling_gm + off));
     }
     GcCompilerFence();
+    AscendC::PipeBarrier<PIPE_ALL>();
 #else
     std::atomic_thread_fence(std::memory_order_seq_cst);
 #endif
@@ -270,6 +271,32 @@ __aicore__ inline void GcCopyUbToGm(
     AscendC::GlobalTensor<T> dst_gt;
     dst_gt.SetGlobalBuffer(dst_gm, count);
     AscendC::DataCopy(dst_gt, src_ub, count);
+    AscendC::PipeBarrier<PIPE_ALL>();
+#endif
+}
+
+// UB 内 VECIN -> VECOUT 搬运辅助：CANN 9.2.0 禁止直接对 VECCALC/VECIN 做 UB->GM DataCopy，
+// 也避免直接对 VECIN->VECOUT 做不支持的 DataCopy 通路，改用 Vector Adds(src, 0) 完成合规搬运。
+__aicore__ inline void GcCopyVecInToVecOutBytes(
+    AscendC::LocalTensor<int32_t> dst_out_i32,
+    AscendC::LocalTensor<int32_t> src_in_i32,
+    AscendC::LocalTensor<int8_t> dst_out_i8,
+    AscendC::LocalTensor<int8_t> src_in_i8,
+    uint32_t byte_count) {
+#if defined(HOST_NATIVE_SIM)
+    (void)dst_out_i32;
+    (void)src_in_i32;
+    std::memcpy(dst_out_i8.GetPhyAddr(), src_in_i8.GetPhyAddr(), byte_count);
+#else
+    uint32_t n_i32 = byte_count / 4u;
+    AscendC::PipeBarrier<PIPE_ALL>();
+    if (n_i32 > 0) {
+        AscendC::Adds(dst_out_i32, src_in_i32, static_cast<int32_t>(0), static_cast<int32_t>(n_i32));
+        AscendC::PipeBarrier<PIPE_ALL>();
+    }
+    for (uint32_t i = n_i32 * 4u; i < byte_count; ++i) {
+        dst_out_i8.SetValue(i, src_in_i8.GetValue(i));
+    }
     AscendC::PipeBarrier<PIPE_ALL>();
 #endif
 }

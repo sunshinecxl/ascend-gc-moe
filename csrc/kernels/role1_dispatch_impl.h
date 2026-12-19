@@ -17,9 +17,10 @@ public:
         comm_id_ = comm_id;
         num_comm_aivs_ = num_comm_aivs;
 
-        // UB 预算检查：32KB x_staging + 16KB 路由计数/前缀和 = 48KB（远小于单核 192KB UB 上限）
+        // UB 预算检查：16KB VECIN + 16KB VECOUT + 16KB 路由计数/前缀和 = 48KB（远小于单核 192KB UB 上限）
         if ASCEND_IS_AIV {
-            pipe_.InitBuffer(ub_x_buf_, 32 * 1024);
+            pipe_.InitBuffer(ub_x_in_buf_, 16 * 1024);
+            pipe_.InitBuffer(ub_x_out_buf_, 16 * 1024);
             pipe_.InitBuffer(ub_scratch_buf_, 16 * 1024);
         }
     }
@@ -29,6 +30,8 @@ public:
         __gm__ AscendSymmHeader* hdr = GetLocalHeader(symm_base_);
         const uint32_t parity = static_cast<uint32_t>(GcLoadSignal(&hdr->recv_parity) & 1LL);
         const int64_t epoch = GcLoadSignal(&hdr->role3_epoch) + 1;
+        // 核启动前失效 Scalar DCache，防止读取到 Host 异步拷贝前的旧 topk_idx / topk_weights 缓存
+        GcFlushScalarCache(symm_base_);
 
         const uint32_t P = tiling_.num_ranks;
         const uint32_t my_pe = tiling_.my_pe;
@@ -40,7 +43,10 @@ public:
         const uint32_t B_M = tiling_.block_m;
         const uint32_t ring_cap = tiling_.ring_capacity;
 
-        auto x_ub = ub_x_buf_.Get<int8_t>();
+        auto x_in_i8 = ub_x_in_buf_.Get<int8_t>();
+        auto x_in_i32 = ub_x_in_buf_.Get<int32_t>();
+        auto x_out_i8 = ub_x_out_buf_.Get<int8_t>();
+        auto x_out_i32 = ub_x_out_buf_.Get<int32_t>();
         auto scratch_i32 = ub_scratch_buf_.Get<int32_t>();
 
         // 步骤 1：本地路由计数与出站元数据打包（仅由通信分区 comm_id == 0 汇总）
@@ -85,6 +91,8 @@ public:
                 }
             }
             AscendC::PipeBarrier<PIPE_ALL>();
+            // 先将 out_meta 标量写入刷回 GM，确保对等 Die 拉取时可见最新元数据
+            GcFlushScalarCache(symm_base_);
 
             // 向各目标 Die 的双缓冲接收矩阵写回 (src_offset << 32 | count)
             for (uint32_t e = 0; e < E; ++e) {
@@ -138,6 +146,8 @@ public:
                 }
             }
             AscendC::PipeBarrier<PIPE_ALL>();
+            // 先将 descs 标量写入刷回 GM，再发布 total_logical_blocks 唤醒 Role 2
+            GcFlushScalarCache(symm_base_);
             GcStoreSignal(&hdr->total_logical_blocks, (epoch << 32) | static_cast<int64_t>(n_blocks));
         }
 
@@ -151,7 +161,8 @@ public:
         __gm__ RoutedTokenMeta* ring_meta = reinterpret_cast<__gm__ RoutedTokenMeta*>(symm_base_ + tiling_.off_ring_meta);
 
         const bool p_is_pow2 = (P & (P - 1u)) == 0u;
-        const uint32_t ub_max_rows = (32u * 1024u) / H; // 计算 32KB UB 单次可安全暂存的最大行数
+        constexpr uint32_t kCopyChunkBytes = 16u * 1024u;
+        const uint32_t ub_max_rows = kCopyChunkBytes / H; // 计算 16KB UB 分片单次可安全暂存的最大行数
         const uint32_t chunk_rows = ub_max_rows > 0 ? ub_max_rows : 1u;
 
         // 步骤 5：全体通信 AIV 按 stride 认领逻辑块，从远端拉取 Token 到有界 Token Ring 并释放 l1_full_count
@@ -211,9 +222,16 @@ public:
                             StoreRoutedTokenMeta(dst_meta_block[dst_r], m);
                             dst_sc_block[dst_r] = peer_sc[m.src_token];
 
-                            // 经本地 UB 暂存行拉取 H 字节 INT8 激活到 Token Ring
-                            GcCopyGmToUb(x_ub, peer_x + static_cast<uint64_t>(m.src_token) * H, H);
-                            GcCopyUbToGm(dst_x_block + static_cast<uint64_t>(dst_r) * H, x_ub, H);
+                            // 经本地 UB VECIN -> Vector(Adds 0) -> VECOUT 分片拉取 H 字节 INT8 激活到 Token Ring
+                            const uint64_t src_row_off = static_cast<uint64_t>(m.src_token) * H;
+                            const uint64_t dst_row_off = static_cast<uint64_t>(dst_r) * H;
+                            for (uint32_t h0 = 0; h0 < H; h0 += kCopyChunkBytes) {
+                                uint32_t ch = H - h0;
+                                if (ch > kCopyChunkBytes) ch = kCopyChunkBytes;
+                                GcCopyGmToUb(x_in_i8, peer_x + src_row_off + h0, ch);
+                                GcCopyVecInToVecOutBytes(x_out_i32, x_in_i32, x_out_i8, x_in_i8, ch);
+                                GcCopyUbToGm(dst_x_block + dst_row_off + h0, x_out_i8, ch);
+                            }
                         }
                         pos += batch;
                         written += batch;
@@ -223,15 +241,29 @@ public:
             }
 
             // 对 [valid_m .. m_hw - 1] 行补零对齐至 16 的倍数，保障 Cube 16 行分形计算安全
-            for (uint32_t pad_r = valid_m; pad_r < m_hw; ++pad_r) {
-                dst_sc_block[pad_r] = 0.0f;
-                dst_meta_block[pad_r].src_pe = -1;
-                dst_meta_block[pad_r].src_token = -1;
-                dst_meta_block[pad_r].topk_slot = -1;
-                dst_meta_block[pad_r].route_weight = 0.0f;
-                __gm__ int8_t* zrow = dst_x_block + static_cast<uint64_t>(pad_r) * H;
-                for (uint32_t c = 0; c < H; ++c) {
-                    zrow[c] = 0;
+            if (valid_m < m_hw) {
+                uint32_t zero_words = (H < kCopyChunkBytes ? H : kCopyChunkBytes) / 4u;
+                for (uint32_t wi = 0; wi < zero_words; ++wi) {
+                    x_out_i32.SetValue(wi, 0);
+                }
+                uint32_t tail_start = zero_words * 4u;
+                uint32_t max_bytes = (H < kCopyChunkBytes) ? H : kCopyChunkBytes;
+                for (uint32_t bi = tail_start; bi < max_bytes; ++bi) {
+                    x_out_i8.SetValue(bi, 0);
+                }
+                AscendC::PipeBarrier<PIPE_ALL>();
+                for (uint32_t pad_r = valid_m; pad_r < m_hw; ++pad_r) {
+                    dst_sc_block[pad_r] = 0.0f;
+                    dst_meta_block[pad_r].src_pe = -1;
+                    dst_meta_block[pad_r].src_token = -1;
+                    dst_meta_block[pad_r].topk_slot = -1;
+                    dst_meta_block[pad_r].route_weight = 0.0f;
+                    __gm__ int8_t* zrow = dst_x_block + static_cast<uint64_t>(pad_r) * H;
+                    for (uint32_t h0 = 0; h0 < H; h0 += kCopyChunkBytes) {
+                        uint32_t ch = H - h0;
+                        if (ch > kCopyChunkBytes) ch = kCopyChunkBytes;
+                        GcCopyUbToGm(zrow + h0, x_out_i8, ch);
+                    }
                 }
             }
 
@@ -249,7 +281,8 @@ private:
     uint32_t num_comm_aivs_ = 8;
 
     AscendC::TPipe pipe_;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> ub_x_buf_;
+    AscendC::TBuf<AscendC::TPosition::VECIN> ub_x_in_buf_;
+    AscendC::TBuf<AscendC::TPosition::VECOUT> ub_x_out_buf_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub_scratch_buf_;
 };
 

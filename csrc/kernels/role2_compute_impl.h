@@ -105,19 +105,23 @@ public:
                     AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(FLAG_W1_DONE);
 
                     AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FLAG_MID_READY);
+                    AscendC::PipeBarrier<PIPE_ALL>();
                     RunCubeW2(mid_int8, w2_shared_nz_, 0, w2_i32_out, valid_m, m_hw, H, I);
                     AscendC::PipeBarrier<PIPE_ALL>();
                     AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(FLAG_W2_DONE);
 
                     AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FLAG_SCATTER_DONE);
+                    AscendC::PipeBarrier<PIPE_ALL>();
                 } else {
                     AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FLAG_W1_DONE);
+                    AscendC::PipeBarrier<PIPE_ALL>();
                     RunAivSwiGLURequant(w1_i32_out, x_sc_block, w1_shared_scale_, nullptr,
                                         mid_int8, mid_scale, valid_m, I);
                     AscendC::PipeBarrier<PIPE_ALL>();
                     AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(FLAG_MID_READY);
 
                     AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FLAG_W2_DONE);
+                    AscendC::PipeBarrier<PIPE_ALL>();
                     uint32_t sub = GetMixSubAivId();
                     auto sc_ub = ub_scatter_buf_.Get<uint16_t>();
                     for (uint32_t r = sub; r < valid_m; r += 2u) {
@@ -162,12 +166,17 @@ public:
                 ? static_cast<int64_t>(GcLoadSignal(&hdr->total_logical_blocks) & 0xFFFFFFFFLL)
                 : -1LL;
             GcStoreSignal(&hdr->comp_group_ctrl[comp_group_id_], ctrl);
+            AscendC::PipeBarrier<PIPE_ALL>();
             AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(FLAG_CTRL_READY);
         } else {
             AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FLAG_CTRL_READY);
+            // 关键：CrossCoreWaitFlag<PIPE_MTE2> 仅阻塞 MTE2 流水线，必须紧跟 PipeBarrier<PIPE_ALL>()
+            // 强制标量流水线 PIPE_S 等待硬件标志到达后，再读取 comp_group_ctrl（否则 AIV 会提前读到 0 并早退致死锁）。
+            AscendC::PipeBarrier<PIPE_ALL>();
             ctrl = GcLoadSignal(&hdr->comp_group_ctrl[comp_group_id_]);
         }
         if (ctrl <= 0) {
+            AscendC::PipeBarrier<PIPE_ALL>();
             return;
         }
         const uint32_t n_blocks = static_cast<uint32_t>(ctrl);
@@ -190,7 +199,9 @@ public:
                 // 避免双 AIV 尚未完成 FLAG_CTRL_READY 读取时出现竞态），仅在超时时写入 -1LL 并经 FLAG_W1_DONE 唤醒 AIV 共同退出。
                 if (!GcWaitSignalAtLeast(&hdr->l1_full_count[ring_slot], static_cast<int64_t>(ring_gen + 1u), tiling_.timeout_cycles)) {
                     GcStoreSignal(&hdr->comp_group_ctrl[comp_group_id_], -1LL);
+                    AscendC::PipeBarrier<PIPE_ALL>();
                     AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(FLAG_W1_DONE);
+                    AscendC::PipeBarrier<PIPE_ALL>();
                     return;
                 }
                 GcFlushScalarCache(symm_base_);
@@ -207,17 +218,22 @@ public:
                 AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(FLAG_W1_DONE);
 
                 AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FLAG_MID_READY);
+                AscendC::PipeBarrier<PIPE_ALL>();
                 RunCubeW2(mid_int8, w2_routed_nz_, loc_e, w2_i32_out, valid_m, m_hw, H, I);
                 AscendC::PipeBarrier<PIPE_ALL>();
                 AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(FLAG_W2_DONE);
 
                 AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FLAG_SCATTER_DONE);
+                AscendC::PipeBarrier<PIPE_ALL>();
                 // 必须在两个 AIV 都完成 Scatter 读取 ring_meta 后，才允许释放 Token Ring 槽位，
                 // 否则环形队列回绕时 Role 1 会提前覆盖尚未被 AIV 读完的源端定位元数据。
                 GcStoreSignal(&hdr->l1_empty_count[ring_slot], static_cast<int64_t>(ring_gen + 1u));
             } else {
                 AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FLAG_W1_DONE);
+                // 同样强制 PIPE_S 等待 FLAG_W1_DONE，确保读取到最新的 comp_group_ctrl 与 descs[logical_idx]
+                AscendC::PipeBarrier<PIPE_ALL>();
                 if (GcLoadSignal(&hdr->comp_group_ctrl[comp_group_id_]) < 0) {
+                    AscendC::PipeBarrier<PIPE_ALL>();
                     return;
                 }
                 GcFlushScalarCache(symm_base_);
@@ -235,6 +251,7 @@ public:
                 AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(FLAG_MID_READY);
 
                 AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FLAG_W2_DONE);
+                AscendC::PipeBarrier<PIPE_ALL>();
                 // Direct Partial Scatter：组内双 AIV 分工把 BF16 部分和直推到源 Die 的 combine_buf 槽位
                 uint32_t sub = GetMixSubAivId();
                 auto sc_ub = ub_scatter_buf_.Get<uint16_t>();

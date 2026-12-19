@@ -63,6 +63,8 @@ __aicore__ inline void GcFlushScalarCache(GM_ADDR valid_gm_addr) {
     AscendC::DataCacheCleanAndInvalid<int64_t,
         AscendC::CacheLine::ENTIRE_DATA_CACHE,
         AscendC::DcciDst::CACHELINE_OUT>(dummy);
+    GcCompilerFence();
+    AscendC::PipeBarrier<PIPE_ALL>();
 #endif
 }
 
@@ -128,6 +130,7 @@ __aicore__ inline void GcStoreSignal(__gm__ CachelineSignal* sig, int64_t v) {
     GcCompilerFence();
     GcDcciClean(sig);
     GcCompilerFence();
+    AscendC::PipeBarrier<PIPE_ALL>();
 #endif
 }
 

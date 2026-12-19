@@ -111,14 +111,7 @@ public:
                             uint32_t owner_pe = static_cast<uint32_t>(exp_id) / e_local;
                             uint32_t bit = 1u << owner_pe;
                             if ((peer_checked_mask & bit) == 0u) {
-                                uint64_t start_cycle = AscendC::GetSystemCycle();
-                                while (GcLoadSignal(&hdr->combine_ready[owner_pe]) < epoch) {
-                                    if (tiling_.timeout_cycles > 0 &&
-                                        (AscendC::GetSystemCycle() - start_cycle) > tiling_.timeout_cycles) {
-                                        break;
-                                    }
-                                    GcSpinPause();
-                                }
+                                GcWaitSignalAtLeast(&hdr->combine_ready[owner_pe], epoch, tiling_.timeout_cycles);
                                 peer_checked_mask |= bit;
                             }
                         }

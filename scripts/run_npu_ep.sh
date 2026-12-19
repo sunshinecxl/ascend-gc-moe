@@ -134,7 +134,27 @@ _need_kernel_rebuild() {
 }
 
 if _need_kernel_rebuild; then
-  echo "=== [Rebuild] Detected updated Ascend C kernel/header source; rebuilding gc_moe_kernels ==="
+  # ascendc.cmake 的 ExternalProject 外层时间戳无法可靠感知头文件变更，且 merge_obj_text.sh 会原地改写 .o，
+  # 因此检测到核或头文件更新时先保存缓存配置并执行干净全量重编 gc_moe_kernels。
+  _cached_soc="$(grep -m1 '^SOC_VERSION:STRING=' "${ROOT}/build_npu/CMakeCache.txt" | cut -d= -f2- || true)"
+  _cached_klib="$(grep -m1 '^GC_MOE_KERNEL_LIB_TYPE:STRING=' "${ROOT}/build_npu/CMakeCache.txt" | cut -d= -f2- || true)"
+  _klib_type="${_cached_klib:-${GC_MOE_KERNEL_LIB_TYPE:-SHARED}}"
+  _cmake_args=(
+    -S "${ROOT}"
+    -B "${ROOT}/build_npu"
+    -DRUN_MODE=npu
+    "-DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE:-Release}"
+    "-DGC_MOE_KERNEL_LIB_TYPE=${_klib_type}"
+  )
+  if [[ -n "${_cached_soc:-${SOC_VERSION:-}}" ]]; then
+    _cmake_args+=("-DSOC_VERSION=${_cached_soc:-${SOC_VERSION:-}}")
+  fi
+  if [[ -n "${SHMEM_HOME:-}" ]]; then
+    _cmake_args+=("-DSHMEM_HOME=${SHMEM_HOME}")
+  fi
+  echo "=== [Rebuild] Detected updated Ascend C kernel/header source; clean rebuilding gc_moe_kernels (${_klib_type}) ==="
+  rm -rf "${ROOT}/build_npu" && mkdir -p "${ROOT}/build_npu"
+  cmake "${_cmake_args[@]}"
   cmake --build "${ROOT}/build_npu" --target gc_moe_kernels -j"${GC_MOE_BUILD_JOBS:-8}"
   _force_ext_rebuild=1
 fi

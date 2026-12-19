@@ -53,7 +53,7 @@ def benchmark_gc_moe(T_list=(1, 2, 4, 8, 16, 32, 64, 128, 256)):
             )
 
             if rank == 0:
-                print(f"=== Ascend-GC-MoE EP{world_size} Decode Latency Sweep (H={H}, I={I}, E={E}, k={k}) ===")
+                print(f"=== Ascend-GC-MoE EP{world_size} Decode Latency Sweep (H={H}, I={I}, E={E}, k={k}) ===", flush=True)
 
             for T in T_list:
                 x_int8 = torch.randint(-60, 61, (T, H), dtype=torch.int8, device=device)
@@ -94,7 +94,7 @@ def benchmark_gc_moe(T_list=(1, 2, 4, 8, 16, 32, 64, 128, 256)):
                 med_us = torch.tensor([statistics.median(window_us)], dtype=torch.float32, device=device)
                 dist.all_reduce(med_us, op=dist.ReduceOp.MAX)
                 if rank == 0:
-                    print(f"T={T:3d} tokens/rank (total={T*world_size:4d}): slowest-rank median = {med_us.item():.3f} us")
+                    print(f"T={T:3d} tokens/rank (total={T*world_size:4d}): slowest-rank median = {med_us.item():.3f} us", flush=True)
                 del x_int8, x_scale, topk_idx, topk_w, y, start_ev, end_ev, med_us
 
             del w1_nz, w2_nz, w1_sc_inter, w2_sc_dev, sw1_nz, sw2_nz, sw1_sc_inter, sw2_sc_dev
@@ -107,7 +107,7 @@ def benchmark_gc_moe(T_list=(1, 2, 4, 8, 16, 32, 64, 128, 256)):
             destroy_process_group=task_ok,
         )
         if rank == 0 and task_ok:
-            print("[Cleanup] Released NPU streams, aclgraph, cann-shmem heap, HBM cache, and HCCL group.")
+            print("[Cleanup] Released NPU streams, aclgraph, cann-shmem heap, HBM cache, and HCCL group.", flush=True)
 
 
 if __name__ == "__main__":

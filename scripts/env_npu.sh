@@ -300,9 +300,9 @@ done
 _gc_moe_ld_merged="${_gc_moe_ld_prepend}${_gc_moe_ld_tail:+:${_gc_moe_ld_tail}}"
 export LD_LIBRARY_PATH="$(_gc_moe_dedup_paths "${_gc_moe_ld_merged}")"
 
-# 规避多进程/共享服务器争抢 HCCL 默认固定端口 16666（报错 EI0020）
-export HCCL_NPU_SOCKET_PORT_RANGE="${HCCL_NPU_SOCKET_PORT_RANGE:-60000-60063}"
-export HCCL_HOST_SOCKET_PORT_RANGE="${HCCL_HOST_SOCKET_PORT_RANGE:-60100-60163}"
+# 规避多进程/共享服务器争抢 HCCL 默认固定端口 16666（报错 EI0020）；
+# Host 侧保持默认 auto（由操作系统从临时端口池分配，避免 16 进程共享同一主机 IP 时端口过窄）。
+export HCCL_NPU_SOCKET_PORT_RANGE="${HCCL_NPU_SOCKET_PORT_RANGE:-60000-60099}"
 # CANN 9.2.0 要求 HCCL_CONNECT_TIMEOUT 位于 [120, 7200]，若交互式环境残留小于 120 的旧值则清除以使用官方默认值
 case "${HCCL_CONNECT_TIMEOUT:-}" in
   ''|*[!0-9]*) ;;

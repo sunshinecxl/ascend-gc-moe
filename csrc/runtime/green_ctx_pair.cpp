@@ -38,6 +38,39 @@ static void CheckAcl(aclError err, const char* msg) {
     }
 }
 
+// aclgraph（aclmdlRICaptureBegin）多流捕获要求使用扩展事件接口 aclrtCreateEventExWithFlag，
+// 若当前环境不支持则回退至旧版 aclrtCreateEventWithFlag。
+static void CreateSyncEvent(aclrtEvent* ev, const char* err_msg) {
+    aclError err = aclrtCreateEventExWithFlag(ev, ACL_EVENT_SYNC);
+    if (err != ACL_SUCCESS) {
+        err = aclrtCreateEventWithFlag(ev, ACL_EVENT_SYNC);
+    }
+    CheckAcl(err, err_msg);
+}
+
+static void DestroyGraphEntryResources(GraphCacheEntry& entry) {
+    if (entry.graph != nullptr) {
+        aclmdlRIDestroy(entry.graph);
+        entry.graph = nullptr;
+    }
+    if (entry.dev_tiling != nullptr) {
+        aclrtFree(entry.dev_tiling);
+        entry.dev_tiling = nullptr;
+    }
+    if (entry.ev_fork != nullptr) {
+        aclrtDestroyEvent(entry.ev_fork);
+        entry.ev_fork = nullptr;
+    }
+    if (entry.ev_disp_done != nullptr) {
+        aclrtDestroyEvent(entry.ev_disp_done);
+        entry.ev_disp_done = nullptr;
+    }
+    if (entry.ev_comp_done != nullptr) {
+        aclrtDestroyEvent(entry.ev_comp_done);
+        entry.ev_comp_done = nullptr;
+    }
+}
+
 void AscendGreenContextPair::Init(int32_t dev_id, uint32_t requested_comm_groups) {
     if (initialized) {
         return;
@@ -98,18 +131,9 @@ void AscendGreenContextPair::Init(int32_t dev_id, uint32_t requested_comm_groups
             throw std::runtime_error("aclrtSetStreamResLimit alignment check failed");
         }
 
-        // aclgraph（aclmdlRICaptureBegin）多流捕获要求使用扩展事件接口 aclrtCreateEventExWithFlag，
-        // 若当前环境不支持则回退至旧版 aclrtCreateEventWithFlag。
-        auto create_sync_event = [](aclrtEvent* ev, const char* err_msg) {
-            aclError err = aclrtCreateEventExWithFlag(ev, ACL_EVENT_SYNC);
-            if (err != ACL_SUCCESS) {
-                err = aclrtCreateEventWithFlag(ev, ACL_EVENT_SYNC);
-            }
-            CheckAcl(err, err_msg);
-        };
-        create_sync_event(&ev_fork, "Create ev_fork failed");
-        create_sync_event(&ev_disp_done, "Create ev_disp_done failed");
-        create_sync_event(&ev_comp_done, "Create ev_comp_done failed");
+        CreateSyncEvent(&ev_fork, "Create ev_fork failed");
+        CreateSyncEvent(&ev_disp_done, "Create ev_disp_done failed");
+        CreateSyncEvent(&ev_comp_done, "Create ev_comp_done failed");
 
         // 预分配 Eager 态 Tiling 环形缓冲区（Host 锁页 + Device 固定槽位），杜绝异步拷贝读取栈变量
         CheckAcl(aclrtMalloc(&eager_tiling_dev_ring_, kEagerTilingSlots * kTilingSlotStride, ACL_MEM_MALLOC_HUGE_FIRST),
@@ -139,12 +163,7 @@ void AscendGreenContextPair::InvalidateWorkspaceGraphs(uintptr_t symm_base) {
     }
     for (auto it = graph_cache_.begin(); it != graph_cache_.end();) {
         if (it->first.symm_base == symm_base) {
-            if (it->second.graph != nullptr) {
-                aclmdlRIDestroy(it->second.graph);
-            }
-            if (it->second.dev_tiling != nullptr) {
-                aclrtFree(it->second.dev_tiling);
-            }
+            DestroyGraphEntryResources(it->second);
             it = graph_cache_.erase(it);
         } else {
             ++it;
@@ -169,12 +188,7 @@ void AscendGreenContextPair::Destroy() {
         aclrtSynchronizeStream(comp_stream);
     }
     for (auto& kv : graph_cache_) {
-        if (kv.second.graph != nullptr) {
-            aclmdlRIDestroy(kv.second.graph);
-        }
-        if (kv.second.dev_tiling != nullptr) {
-            aclrtFree(kv.second.dev_tiling);
-        }
+        DestroyGraphEntryResources(kv.second);
     }
     graph_cache_.clear();
     if (eager_tiling_dev_ring_) aclrtFree(eager_tiling_dev_ring_);
@@ -193,13 +207,14 @@ void AscendGreenContextPair::Destroy() {
 }
 
 void AscendGreenContextPair::LaunchEager(
-    const LaunchRoleArgs& args, GM_ADDR tiling_gm, ExecPartitionMode mode, aclrtStream root_stream) {
+    const LaunchRoleArgs& args, GM_ADDR tiling_gm, ExecPartitionMode mode, aclrtStream root_stream,
+    aclrtEvent fork_ev, aclrtEvent disp_ev, aclrtEvent comp_ev) {
     if (mode == ExecPartitionMode::ModeA_DualStream) {
         // 从调用方 root_stream 分叉同步到通信流 comm_stream 与计算流 comp_stream（保证前置 copy_in 已完成）
-        CheckAcl(aclrtRecordEvent(ev_fork, root_stream), "Record ev_fork failed");
-        CheckAcl(aclrtStreamWaitEvent(comm_stream, ev_fork), "Wait ev_fork on comm_stream failed");
+        CheckAcl(aclrtRecordEvent(fork_ev, root_stream), "Record ev_fork failed");
+        CheckAcl(aclrtStreamWaitEvent(comm_stream, fork_ev), "Wait ev_fork on comm_stream failed");
         if (root_stream != comp_stream) {
-            CheckAcl(aclrtStreamWaitEvent(comp_stream, ev_fork), "Wait ev_fork on comp_stream failed");
+            CheckAcl(aclrtStreamWaitEvent(comp_stream, fork_ev), "Wait ev_fork on comp_stream failed");
         }
 
         // 严格入队序约束：必须先将有界任务 Role 1 排入 comm_stream，再将轮询任务 Role 2 排入 comp_stream，
@@ -209,7 +224,7 @@ void AscendGreenContextPair::LaunchEager(
             ACLRT_LAUNCH_KERNEL(role1_dispatch_kernel)(
                 comm_aivs, comm_stream, args.symm_base, tiling_gm);
         }
-        CheckAcl(aclrtRecordEvent(ev_disp_done, comm_stream), "Record ev_disp_done failed");
+        CheckAcl(aclrtRecordEvent(disp_ev, comm_stream), "Record ev_disp_done failed");
 
         {
             ScopedStreamResGuard guard(comp_stream);
@@ -220,13 +235,13 @@ void AscendGreenContextPair::LaunchEager(
                 tiling_gm);
         }
         if (root_stream != comp_stream) {
-            CheckAcl(aclrtRecordEvent(ev_comp_done, comp_stream), "Record ev_comp_done failed");
+            CheckAcl(aclrtRecordEvent(comp_ev, comp_stream), "Record ev_comp_done failed");
         }
 
         // 在 root_stream 上汇合 Role 1 与 Role 2，随后直接在 root_stream 上下发 Role 3 收尾与 Combine 归约
-        CheckAcl(aclrtStreamWaitEvent(root_stream, ev_disp_done), "Wait ev_disp_done failed");
+        CheckAcl(aclrtStreamWaitEvent(root_stream, disp_ev), "Wait ev_disp_done failed");
         if (root_stream != comp_stream) {
-            CheckAcl(aclrtStreamWaitEvent(root_stream, ev_comp_done), "Wait ev_comp_done failed");
+            CheckAcl(aclrtStreamWaitEvent(root_stream, comp_ev), "Wait ev_comp_done failed");
         }
         ACLRT_LAUNCH_KERNEL(role3_finalize_kernel)(
             args.tiling.finalize_aivs, root_stream,
@@ -255,7 +270,7 @@ void AscendGreenContextPair::StageEagerTilingAndLaunch(
                               host_slot, sizeof(AscendGCMoeTiling),
                               ACL_MEMCPY_HOST_TO_DEVICE, root_stream),
              "aclrtMemcpyAsync eager tiling failed");
-    LaunchEager(args, dev_slot, mode, root_stream);
+    LaunchEager(args, dev_slot, mode, root_stream, ev_fork, ev_disp_done, ev_comp_done);
 }
 
 void AscendGreenContextPair::Execute(const LaunchRoleArgs& args, aclrtStream caller_stream, bool use_graph) {
@@ -279,25 +294,33 @@ void AscendGreenContextPair::Execute(const LaunchRoleArgs& args, aclrtStream cal
 
     auto it = graph_cache_.find(key);
     if (it == graph_cache_.end()) {
-        // 每个 GraphCacheKey 绑定一份不可变常驻 Device Tiling，保证 aclgraph 多次重放地址固定且安全
-        void* dev_tiling = nullptr;
-        CheckAcl(aclrtMalloc(&dev_tiling, kTilingSlotStride, ACL_MEM_MALLOC_HUGE_FIRST),
+        GraphCacheEntry entry{};
+        // 每个 GraphCacheKey 绑定一份不可变常驻 Device Tiling 与独立事件组，保证 aclgraph 多次重放互不串扰
+        CheckAcl(aclrtMalloc(&entry.dev_tiling, kTilingSlotStride, ACL_MEM_MALLOC_HUGE_FIRST),
                  "aclrtMalloc graph tiling failed");
-        CheckAcl(aclrtMemcpy(dev_tiling, sizeof(AscendGCMoeTiling),
-                             &args.tiling, sizeof(AscendGCMoeTiling),
-                             ACL_MEMCPY_HOST_TO_DEVICE),
-                 "aclrtMemcpy graph tiling failed");
+        try {
+            CheckAcl(aclrtMemcpy(entry.dev_tiling, sizeof(AscendGCMoeTiling),
+                                 &args.tiling, sizeof(AscendGCMoeTiling),
+                                 ACL_MEMCPY_HOST_TO_DEVICE),
+                     "aclrtMemcpy graph tiling failed");
+            CreateSyncEvent(&entry.ev_fork, "Create graph ev_fork failed");
+            CreateSyncEvent(&entry.ev_disp_done, "Create graph ev_disp_done failed");
+            CreateSyncEvent(&entry.ev_comp_done, "Create graph ev_comp_done failed");
+        } catch (...) {
+            DestroyGraphEntryResources(entry);
+            throw;
+        }
 
         const char* strict_env = std::getenv("GC_MOE_STRICT_ACLGRAPH");
         bool strict_graph = (strict_env != nullptr && std::strcmp(strict_env, "1") == 0);
 
-        aclmdlRI graph = nullptr;
         std::string cap_exc_msg;
         aclError cap_err = aclmdlRICaptureBegin(exec_stream, ACL_MODEL_RI_CAPTURE_MODE_RELAXED);
         if (cap_err == ACL_SUCCESS) {
             try {
-                LaunchEager(args, static_cast<GM_ADDR>(dev_tiling), mode, exec_stream);
-                cap_err = aclmdlRICaptureEnd(exec_stream, &graph);
+                LaunchEager(args, static_cast<GM_ADDR>(entry.dev_tiling), mode, exec_stream,
+                            entry.ev_fork, entry.ev_disp_done, entry.ev_comp_done);
+                cap_err = aclmdlRICaptureEnd(exec_stream, &entry.graph);
             } catch (const std::exception& e) {
                 cap_exc_msg = e.what();
                 // 异常退出前必须强制结束流捕获，防止 exec_stream 滞留在 CAPTURED 状态引发 EE1016
@@ -306,16 +329,16 @@ void AscendGreenContextPair::Execute(const LaunchRoleArgs& args, aclrtStream cal
                 if (aborted_graph != nullptr) {
                     aclmdlRIDestroy(aborted_graph);
                 }
-                if (graph != nullptr) {
-                    aclmdlRIDestroy(graph);
-                    graph = nullptr;
+                if (entry.graph != nullptr) {
+                    aclmdlRIDestroy(entry.graph);
+                    entry.graph = nullptr;
                 }
                 cap_err = ACL_ERROR_INVALID_PARAM;
             }
         }
 
-        if (cap_err != ACL_SUCCESS || graph == nullptr) {
-            aclrtFree(dev_tiling);
+        if (cap_err != ACL_SUCCESS || entry.graph == nullptr) {
+            DestroyGraphEntryResources(entry);
             if (strict_graph) {
                 if (!cap_exc_msg.empty()) {
                     throw std::runtime_error(std::string("aclgraph capture failed: ") + cap_exc_msg);
@@ -337,10 +360,9 @@ void AscendGreenContextPair::Execute(const LaunchRoleArgs& args, aclrtStream cal
         }
 
         // 首次异步回放校验：确认捕获图不仅能生成，也能在当前 CANN/驱动上正常下发
-        aclError first_exec_err = aclmdlRIExecuteAsync(graph, exec_stream);
+        aclError first_exec_err = aclmdlRIExecuteAsync(entry.graph, exec_stream);
         if (first_exec_err != ACL_SUCCESS) {
-            aclmdlRIDestroy(graph);
-            aclrtFree(dev_tiling);
+            DestroyGraphEntryResources(entry);
             if (strict_graph) {
                 CheckAcl(first_exec_err, "aclmdlRIExecuteAsync failed");
             }
@@ -356,7 +378,7 @@ void AscendGreenContextPair::Execute(const LaunchRoleArgs& args, aclrtStream cal
             return;
         }
 
-        graph_cache_.emplace(key, GraphCacheEntry{graph, dev_tiling});
+        graph_cache_.emplace(key, entry);
         return;
     }
     CheckAcl(aclmdlRIExecuteAsync(it->second.graph, exec_stream), "aclmdlRIExecuteAsync failed");

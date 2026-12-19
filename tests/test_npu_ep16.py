@@ -86,7 +86,7 @@ def main():
                         )
 
                 if rank == 0:
-                    print(f"[PASS] EP{world_size} NPU replay T={T} (x3): finite & bit-exact, shape={tuple(y.shape)}")
+                    print(f"[PASS] EP{world_size} NPU replay T={T} (x3): finite & bit-exact, shape={tuple(y.shape)}", flush=True)
 
                 # 对 T == 8 跨全部 Rank 仅汇总轻量的输入/元数据/输出（< 1MB），
                 # 在 rank 0 CPU 上按相同随机种子确定性重建全量权重，节省每卡 ~4.8GB 临时 HBM 与 77GB HCCL 传输
@@ -152,7 +152,8 @@ def main():
                         ).item()
                         print(
                             f"[Check] EP{world_size} T={T} vs FP32 ref: "
-                            f"cos_sim={cos_sim:.6f}, rel_l2={rel_l2:.6f}"
+                            f"cos_sim={cos_sim:.6f}, rel_l2={rel_l2:.6f}",
+                            flush=True,
                         )
                         if not (cos_sim > 0.98 and rel_l2 < 0.08):
                             ok_flag.fill_(0)
@@ -177,7 +178,7 @@ def main():
             destroy_process_group=task_ok,
         )
         if rank == 0 and task_ok:
-            print("[Cleanup] Released NPU streams, aclgraph, cann-shmem heap, HBM cache, and HCCL group.")
+            print("[Cleanup] Released NPU streams, aclgraph, cann-shmem heap, HBM cache, and HCCL group.", flush=True)
 
 
 if __name__ == "__main__":

@@ -118,6 +118,7 @@ struct alignas(512) AscendSymmHeader {
     CachelineSignal tag1_arrived[MAX_RANKS_910C];                          // Tag-1 跨 Die 路由元数据就绪信号
     CachelineSignal combine_ready[MAX_RANKS_910C];                         // Role 2 Scatter 完成就绪信号
     CachelineSignal total_logical_blocks;                                  // (epoch << 32) | n_blocks，由 Role 1 唤醒 Role 2
+    CachelineSignal comp_group_ctrl[MAX_COMP_GROUPS];                      // Role 2 核组内 AIC 向双 AIV 广播块数与超时决策的 64B 控制槽
     CachelineSignal expert_recv_matrix[2][MAX_EXPERTS_PER_DIE * MAX_RANKS_910C]; // 双缓冲接收矩阵 (src_off << 32 | count)
     CachelineSignal l1_full_count[MAX_RING_BLOCKS];                        // Token Ring 块级就绪计数（生产者 Role 1 递增）
     CachelineSignal l1_empty_count[MAX_RING_BLOCKS];                       // Token Ring 块级释放计数（消费者 Role 2 读完后递增）

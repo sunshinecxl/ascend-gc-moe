@@ -323,8 +323,8 @@ def preload_matched_cann_runtime() -> Optional[Path]:
         os.environ["ASCEND_OPP_PATH"] = str(cann_root / "opp")
         os.environ["ASCEND_AICPU_PATH"] = str(cann_root)
     # 同一通信域各 Rank 需保持一致的端口范围配置；若外部未指定则回退至统一固定区间规避 16666 冲突
-    os.environ.setdefault("HCCL_NPU_SOCKET_PORT_RANGE", "60000-60063")
-    os.environ.setdefault("HCCL_HOST_SOCKET_PORT_RANGE", "60100-60163")
+    # Host 侧保持默认 auto，避免 16 进程共享同一主机 IP 时端口区间过窄
+    os.environ.setdefault("HCCL_NPU_SOCKET_PORT_RANGE", "60000-60099")
     # CANN 9.2.0 要求 HCCL_CONNECT_TIMEOUT >= 120s，清理小于 120 的残留值防止触发 EI0001
     _hccl_conn = os.environ.get("HCCL_CONNECT_TIMEOUT", "")
     if _hccl_conn.isdigit() and int(_hccl_conn) < 120:

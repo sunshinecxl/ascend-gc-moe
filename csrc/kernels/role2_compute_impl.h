@@ -9,6 +9,7 @@ namespace ascend_gc_moe {
 
 class Role2ComputeDevice {
 public:
+    static constexpr uint16_t FLAG_CTRL_READY = 3;
     static constexpr uint16_t FLAG_W1_DONE = 4;
     static constexpr uint16_t FLAG_MID_READY = 5;
     static constexpr uint16_t FLAG_W2_DONE = 6;
@@ -136,15 +137,20 @@ public:
         // =========================================================================
         // Phase B：路由专家阶段（循环消费 Token Ring 中就绪的逻辑块）
         // =========================================================================
-        // 等待 Role 1 发布本轮 epoch 的 total_logical_blocks 总块数（NPU 下受 timeout_cycles + 自旋上限保护）
-        {
+        // 等待 Role 1 发布本轮 epoch 的 total_logical_blocks 总块数：
+        // 采用 AIC 主导协议（仅由 AIC 执行超时轮询，再经组内 64B 控制槽 + FLAG_CTRL_READY 广播给双 AIV），
+        // 彻底杜绝 MIX_AIC_1_2 下 AIC 与 AIV 各自超时判断不一致导致的 CrossCoreWaitFlag 永久死锁。
+        int64_t ctrl = 0;
+        if ASCEND_IS_AIC {
             uint64_t wait_t0 = AscendC::GetSystemCycle();
             uint64_t wait_spins = 0;
+            bool got_blocks = true;
             while ((GcLoadSignal(&hdr->total_logical_blocks) >> 32) < epoch) {
 #if defined(ASCEND_NPU)
                 if ((tiling_.timeout_cycles > 0 && (AscendC::GetSystemCycle() - wait_t0) > tiling_.timeout_cycles) ||
                     (++wait_spins > 200000000ULL)) {
-                    return;
+                    got_blocks = false;
+                    break;
                 }
 #else
                 (void)wait_t0;
@@ -152,8 +158,19 @@ public:
 #endif
                 GcSpinPause();
             }
+            ctrl = got_blocks
+                ? static_cast<int64_t>(GcLoadSignal(&hdr->total_logical_blocks) & 0xFFFFFFFFLL)
+                : -1LL;
+            GcStoreSignal(&hdr->comp_group_ctrl[comp_group_id_], ctrl);
+            AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(FLAG_CTRL_READY);
+        } else {
+            AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FLAG_CTRL_READY);
+            ctrl = GcLoadSignal(&hdr->comp_group_ctrl[comp_group_id_]);
         }
-        const uint32_t n_blocks = static_cast<uint32_t>(GcLoadSignal(&hdr->total_logical_blocks) & 0xFFFFFFFFLL);
+        if (ctrl <= 0) {
+            return;
+        }
+        const uint32_t n_blocks = static_cast<uint32_t>(ctrl);
 
         __gm__ const LogicalBlockDesc* descs = reinterpret_cast<__gm__ const LogicalBlockDesc*>(
             symm_base_ + tiling_.off_logical_descs);
@@ -166,25 +183,25 @@ public:
         for (uint32_t logical_idx = comp_group_id_; logical_idx < n_blocks; logical_idx += num_comp_groups_) {
             uint32_t ring_slot = logical_idx % ring_cap;
             uint32_t ring_gen = logical_idx / ring_cap;
-
-            // 与 Role 1 的块级生产者-消费者握手：等待当前 ring_slot 数据就绪
-            if (!GcWaitSignalAtLeast(&hdr->l1_full_count[ring_slot], static_cast<int64_t>(ring_gen + 1u), tiling_.timeout_cycles)) {
-                return;
-            }
-            GcFlushScalarCache(symm_base_);
-
-            LogicalBlockDesc desc = LoadLogicalBlockDesc(descs[logical_idx]);
-            uint32_t loc_e = static_cast<uint32_t>(desc.local_expert);
-            uint32_t valid_m = static_cast<uint32_t>(desc.valid_m);
-            uint32_t m_hw = AlignUpU32(valid_m, 16u);
-            if (m_hw > B_M) m_hw = B_M;
-
             uint64_t ring_row_base = static_cast<uint64_t>(ring_slot) * B_M;
-            const __gm__ int8_t* x_block = ring_x + ring_row_base * H;
-            const __gm__ float* x_sc_block = ring_scale + ring_row_base;
-            const __gm__ RoutedTokenMeta* meta_block = ring_meta + ring_row_base;
 
             if ASCEND_IS_AIC {
+                // 仅由 AIC 执行 l1_full_count 等待与超时决策；成功后保持 comp_group_ctrl 为正值（n_blocks 不被覆盖，
+                // 避免双 AIV 尚未完成 FLAG_CTRL_READY 读取时出现竞态），仅在超时时写入 -1LL 并经 FLAG_W1_DONE 唤醒 AIV 共同退出。
+                if (!GcWaitSignalAtLeast(&hdr->l1_full_count[ring_slot], static_cast<int64_t>(ring_gen + 1u), tiling_.timeout_cycles)) {
+                    GcStoreSignal(&hdr->comp_group_ctrl[comp_group_id_], -1LL);
+                    AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(FLAG_W1_DONE);
+                    return;
+                }
+                GcFlushScalarCache(symm_base_);
+
+                LogicalBlockDesc desc = LoadLogicalBlockDesc(descs[logical_idx]);
+                uint32_t loc_e = static_cast<uint32_t>(desc.local_expert);
+                uint32_t valid_m = static_cast<uint32_t>(desc.valid_m);
+                uint32_t m_hw = AlignUpU32(valid_m, 16u);
+                if (m_hw > B_M) m_hw = B_M;
+                const __gm__ int8_t* x_block = ring_x + ring_row_base * H;
+
                 RunCubeW1(x_block, w1_routed_nz_, loc_e, w1_i32_out, valid_m, m_hw, H, I);
                 AscendC::PipeBarrier<PIPE_ALL>();
                 AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(FLAG_W1_DONE);
@@ -200,6 +217,16 @@ public:
                 GcStoreSignal(&hdr->l1_empty_count[ring_slot], static_cast<int64_t>(ring_gen + 1u));
             } else {
                 AscendC::CrossCoreWaitFlag<0x2, PIPE_MTE2>(FLAG_W1_DONE);
+                if (GcLoadSignal(&hdr->comp_group_ctrl[comp_group_id_]) < 0) {
+                    return;
+                }
+                GcFlushScalarCache(symm_base_);
+
+                LogicalBlockDesc desc = LoadLogicalBlockDesc(descs[logical_idx]);
+                uint32_t loc_e = static_cast<uint32_t>(desc.local_expert);
+                uint32_t valid_m = static_cast<uint32_t>(desc.valid_m);
+                const __gm__ float* x_sc_block = ring_scale + ring_row_base;
+                const __gm__ RoutedTokenMeta* meta_block = ring_meta + ring_row_base;
 
                 const __gm__ float* exp_w1_sc = w1_routed_scale_ + static_cast<uint64_t>(loc_e) * (2u * I);
                 RunAivSwiGLURequant(w1_i32_out, x_sc_block, exp_w1_sc, meta_block,

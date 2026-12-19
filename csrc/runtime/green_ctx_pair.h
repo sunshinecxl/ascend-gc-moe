@@ -95,6 +95,10 @@ struct GraphCacheKeyHash {
 struct GraphCacheEntry {
     aclmdlRI graph = nullptr;
     void* dev_tiling = nullptr;
+    // 每个捕获图独占同步事件，避免多形状图（T=1/8/32/128）共享事件句柄引发状态串扰
+    aclrtEvent ev_fork = nullptr;
+    aclrtEvent ev_disp_done = nullptr;
+    aclrtEvent ev_comp_done = nullptr;
 };
 
 // 管理单 Die 上的 Green Context 等价通信流（Stream A）与计算流（Stream B）及 aclgraph 缓存
@@ -137,7 +141,8 @@ private:
     bool graph_capture_disabled_ = false;
     std::unordered_map<GraphCacheKey, GraphCacheEntry, GraphCacheKeyHash> graph_cache_;
 
-    void LaunchEager(const LaunchRoleArgs& args, GM_ADDR tiling_gm, ExecPartitionMode mode, aclrtStream root_stream);
+    void LaunchEager(const LaunchRoleArgs& args, GM_ADDR tiling_gm, ExecPartitionMode mode, aclrtStream root_stream,
+                     aclrtEvent fork_ev, aclrtEvent disp_ev, aclrtEvent comp_ev);
     void StageEagerTilingAndLaunch(const LaunchRoleArgs& args, ExecPartitionMode mode, aclrtStream root_stream);
 };
 

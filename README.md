@@ -164,16 +164,18 @@ bash scripts/build_cann_cpu.sh
    > `probe_green_context_npu` 会实测 `Stream A (0 AIC, 8 AIV)` 与 `Stream B (20 AIC, 40 AIV)` 的硬件周期重叠度 `OverlapRatio`（要求 `> 85%`）。
 2. **执行单机 16-Die (`EP16`) 精度验证与延迟 Sweep 基准**：
    ```bash
-   # 推荐：使用一键净化启动脚本（自动剔除旧版 CANN 残留、检测并增量重编扩展、打印 NPU 空闲状态）
+   # 默认 wait-idle：先在 CPU 上自动增量重编已更新的核/扩展，再轮询等待全部 NPROC 个 Die 空闲后立即抢占启动
    bash scripts/run_npu_ep.sh tests/test_npu_ep16.py
    bash scripts/run_npu_ep.sh benchmarks/bench_vs_mc2.py
 
-   # 空闲 NPU 轮询等待并立即抢占启动（--hold 可对先空闲的 Die 渐进占卡，防等待期间被其他任务抢走）：
-   bash scripts/run_npu_ep.sh --wait-idle tests/test_npu_ep16.py
-   bash scripts/run_npu_ep.sh --wait-idle --hold tests/test_npu_ep16.py
+   # 等待期间对先空闲的 Die 渐进占卡，防止等待剩余卡释放时被他人抢走：
+   bash scripts/run_npu_ep.sh --hold tests/test_npu_ep16.py
 
-   # 立即使用当前空闲 Die 的最大 2 的幂子集运行（例如仅 4 张 Die 空闲时自动跑 EP4）：
+   # 不等待，立即使用当前空闲 Die 的最大 2 的幂子集运行（例如 15/16 空闲时自动跑 EP8）：
    bash scripts/run_npu_ep.sh --grab-free tests/test_npu_ep16.py
+
+   # 跳过等待，仅打印空闲概要并直接启动：
+   bash scripts/run_npu_ep.sh --no-wait tests/test_npu_ep16.py
 
    # 如需切换至 Mode B（单根空间切分保底路径）：
    GC_MOE_ASCEND_MODE=B bash scripts/run_npu_ep.sh tests/test_npu_ep16.py
@@ -197,8 +199,8 @@ bash scripts/build_cann_cpu.sh
 | `SOC_VERSION` | 自动通过 `acl.get_soc_name()` 探测 | 目标芯片型号，如 `Ascend910_93`（910C）或 `Ascend910B1` |
 | `GC_MOE_ASCEND_MODE` | `A` | `A` = 双流 `aclrtSetStreamResLimit` + `aclgraph`；`B` = 单根空间切分模式 |
 | `GC_MOE_ASCEND_COMM_GROUPS` | `4` | 通信分区占用的核组数（对应 `2 * 4 = 8 AIV`，计算分区保留 `20 AIC + 40 AIV`） |
-| `HCCL_NPU_SOCKET_PORT_RANGE` | `run_npu_ep.sh` 自动分配（`60000..64999`） | NPU 侧 HCCL 建链端口范围，避免共享服务器争抢默认 `16666` 端口（报错 `EI0020`） |
-| `HCCL_HOST_SOCKET_PORT_RANGE` | `run_npu_ep.sh` 自动分配（`60050..64999`） | Host 侧 HCCL 建链端口范围（需与通信域内全部 Rank 保持一致） |
+| `HCCL_NPU_SOCKET_PORT_RANGE` | `run_npu_ep.sh` 自动分配（`60000..64999`，宽 100） | NPU 侧 HCCL 建链端口范围，避免共享服务器争抢默认 `16666` 端口（报错 `EI0020`） |
+| `HCCL_HOST_SOCKET_PORT_RANGE` | 默认未限制（`auto`） | Host 侧 HCCL 建链端口范围（交由 OS 临时端口池分配，避免 16 进程共享单主机 IP 时端口不足） |
 
 ---
 

@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
-# 单台昇腾 910C 16-Die（EP16）统一启动脚本：自动净化 CANN/SHMEM 环境、增量重编扩展、探测/抢占空闲 NPU 并调用 torchrun。
+# 单台昇腾 910C 16-Die（EP16）统一启动脚本：自动净化 CANN/SHMEM 环境、增量重编核与扩展、默认等待全部 NPU 空闲后立即抢占并调用 torchrun。
 # 用法：
-#   bash scripts/run_npu_ep.sh tests/test_npu_ep16.py                    # 默认打印空闲概要并直接运行
-#   bash scripts/run_npu_ep.sh --wait-idle tests/test_npu_ep16.py        # 轮询等待 NPROC 个空闲 Die 就绪后立即抢占启动
-#   bash scripts/run_npu_ep.sh --wait-idle --hold tests/test_npu_ep16.py # 轮询并对先空闲 Die 渐进占卡防被他人抢占
-#   bash scripts/run_npu_ep.sh --grab-free tests/test_npu_ep16.py        # 立即使用当前空闲 Die 的最大 2 的幂子集运行
+#   bash scripts/run_npu_ep.sh tests/test_npu_ep16.py                    # 默认等待 NPROC 个 Die 空闲后立即抢占启动
+#   bash scripts/run_npu_ep.sh --hold tests/test_npu_ep16.py           # 等待期间对先空闲 Die 渐进占卡防被他人抢走
+#   bash scripts/run_npu_ep.sh --grab-free tests/test_npu_ep16.py      # 不等待，立即使用当前空闲 Die 的最大 2 的幂子集运行
+#   bash scripts/run_npu_ep.sh --no-wait tests/test_npu_ep16.py        # 仅打印空闲状态并直接启动（不等待）
 #   可选参数：--interval=2 --max-idle-mem=0 --timeout=0 --hold-mb=512
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# 解析前置 NPU 探测与抢占参数（同时兼容对应环境变量）
-PROBE_MODE="report"
+# 解析前置 NPU 探测与抢占参数（默认 wait-idle；同时兼容对应环境变量）
+PROBE_MODE="${GC_MOE_PROBE_MODE:-wait-idle}"
+[[ "${GC_MOE_NO_WAIT:-0}" == "1" ]] && PROBE_MODE="report"
 [[ "${GC_MOE_GRAB_FREE:-0}" == "1" ]] && PROBE_MODE="grab-free"
 [[ "${GC_MOE_WAIT_IDLE:-0}" == "1" ]] && PROBE_MODE="wait-idle"
 PROBE_HOLD="${GC_MOE_HOLD_IDLE:-0}"
@@ -27,6 +28,11 @@ while [[ "$#" -gt 0 ]]; do
       PROBE_MODE="wait-idle"
       shift
       ;;
+    --no-wait)
+      PROBE_MODE="report"
+      PROBE_HOLD=0
+      shift
+      ;;
     --hold)
       PROBE_MODE="wait-idle"
       PROBE_HOLD=1
@@ -34,6 +40,7 @@ while [[ "$#" -gt 0 ]]; do
       ;;
     --grab-free)
       PROBE_MODE="grab-free"
+      PROBE_HOLD=0
       shift
       ;;
     --interval=*)
@@ -62,12 +69,11 @@ while [[ "$#" -gt 0 ]]; do
   esac
 done
 
-# 基于启动脚本自身 PID 分配本次任务专属的统一 HCCL 端口区间（60000..64999），
-# 保证 16 个 Rank 继承完全一致的区间，同时规避共享服务器上默认 16666 端口冲突（EI0020）
+# 基于启动脚本自身 PID 分配本次任务专属的统一 NPU HCCL 端口区间（100 个端口，60000..64999），
+# Host 侧保持默认 auto（由操作系统动态分配临时端口，避免 16 进程共享单主机 IP 时端口不足）
 if [[ -z "${HCCL_NPU_SOCKET_PORT_RANGE:-}" ]]; then
   _hccl_base=$(( 60000 + ($$ % 50) * 100 ))
-  export HCCL_NPU_SOCKET_PORT_RANGE="${_hccl_base}-$((_hccl_base + 49))"
-  export HCCL_HOST_SOCKET_PORT_RANGE="${HCCL_HOST_SOCKET_PORT_RANGE:-$((_hccl_base + 50))-$((_hccl_base + 99))}"
+  export HCCL_NPU_SOCKET_PORT_RANGE="${_hccl_base}-$((_hccl_base + 99))"
 fi
 
 # shellcheck source=scripts/env_npu.sh
@@ -105,12 +111,41 @@ if [[ "$#" -eq 0 ]]; then
   set -- "${ROOT}/tests/test_npu_ep16.py"
 fi
 
-# 仅在 build_npu 已编译完成且检测到 Host 侧 C++ 源码更新时，自动增量重编 ascend_gc_moe_ext（约 5 秒，不重编 Ascend C 核）
+# 在进入 NPU 等待/抢占之前完成全部 CPU 侧增量构建，确保 NPU 一旦空闲立即抢占拉起
+_force_ext_rebuild=0
+_need_kernel_rebuild() {
+  [[ "${GC_MOE_SKIP_KERNEL_REBUILD:-0}" == "1" ]] && return 1
+  [[ -f "${ROOT}/build_npu/CMakeCache.txt" ]] || return 1
+  local klib=""
+  if [[ -f "${ROOT}/build_npu/lib/libgc_moe_kernels.so" ]]; then
+    klib="${ROOT}/build_npu/lib/libgc_moe_kernels.so"
+  elif [[ -f "${ROOT}/build_npu/lib/libgc_moe_kernels.a" ]]; then
+    klib="${ROOT}/build_npu/lib/libgc_moe_kernels.a"
+  else
+    return 1
+  fi
+  local f
+  for f in "${ROOT}/CMakeLists.txt" "${ROOT}/csrc/include/"* "${ROOT}/csrc/kernels/"*; do
+    if [[ -f "${f}" && "${f}" -nt "${klib}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+if _need_kernel_rebuild; then
+  echo "=== [Rebuild] Detected updated Ascend C kernel/header source; rebuilding gc_moe_kernels ==="
+  cmake --build "${ROOT}/build_npu" --target gc_moe_kernels -j"${GC_MOE_BUILD_JOBS:-8}"
+  _force_ext_rebuild=1
+fi
+
+# 仅在 build_npu 已编译完成且检测到 Host 侧 C++ 源码或核库更新时，自动增量重编 ascend_gc_moe_ext
 _need_ext_rebuild() {
   [[ "${GC_MOE_SKIP_EXT_REBUILD:-0}" == "1" ]] && return 1
   if [[ ! -f "${ROOT}/build_npu/lib/libgc_moe_kernels.so" && ! -f "${ROOT}/build_npu/lib/libgc_moe_kernels.a" ]]; then
     return 1
   fi
+  [[ "${_force_ext_rebuild}" -eq 1 ]] && return 0
   local ext_so=""
   local cand
   for cand in "${ROOT}"/ascend_gc_moe_ext*.so; do
@@ -124,7 +159,7 @@ _need_ext_rebuild() {
     return 0
   fi
   local f
-  for f in "${ROOT}/setup.py" "${ROOT}/csrc/runtime/"* "${ROOT}/csrc/kernels/weight_prepack."*; do
+  for f in "${ROOT}/setup.py" "${ROOT}/csrc/include/"* "${ROOT}/csrc/runtime/"* "${ROOT}/csrc/kernels/weight_prepack."*; do
     if [[ -f "${f}" && "${f}" -nt "${ext_so}" ]]; then
       return 0
     fi
@@ -211,7 +246,7 @@ echo "=== [Env] ASCEND_HOME_PATH=${ASCEND_HOME_PATH:-unknown} ==="
 echo "=== [Env] SHMEM_HOME=${SHMEM_HOME:-unknown} ==="
 echo "=== [Env] LD_LIBRARY_PATH[0]=${FIRST_LD:-empty} ==="
 echo "=== [Env] HCCL_NPU_SOCKET_PORT_RANGE=${HCCL_NPU_SOCKET_PORT_RANGE:-unset} ==="
-echo "=== [Env] HCCL_HOST_SOCKET_PORT_RANGE=${HCCL_HOST_SOCKET_PORT_RANGE:-unset} ==="
+echo "=== [Env] HCCL_HOST_SOCKET_PORT_RANGE=${HCCL_HOST_SOCKET_PORT_RANGE:-auto} ==="
 echo "=== [Env] ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-all} (NPROC=${NPROC}) ==="
 echo "=== [Launch] ${TORCHRUN_CMD[*]} --nproc_per_node=${NPROC} ${EXTRA_TORCHRUN_ARGS[*]:-} $* ==="
 
